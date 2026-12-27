@@ -21,7 +21,7 @@ link_libs_for() {
   case "${key}" in
     *android*) echo "-lm -ldl" ;;
     *apple-darwin*|*apple-ios*|Darwin*) echo "-lpthread -lm" ;;
-    *windows-gnu*|MINGW*|MSYS*|CYGWIN*) echo "-lpthread -lm -lws2_32 -luserenv -lntdll -lbcrypt" ;;
+    *windows-gnu*|MINGW*|MSYS*|CYGWIN*) echo "-lpthread -lm -lws2_32 -luserenv -lntdll -lbcrypt -lsynchronization" ;;
     *) echo "-lm -lpthread -ldl" ;;
   esac
 }

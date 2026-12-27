@@ -652,10 +652,11 @@ fn multipage_dense_city_and_station_packing_stays_subsecond_and_overlap_free() {
             "expected multi-page split (>= {min_pages} pages), got {}",
             atlas.atlas_count()
         );
-        // Must complete fast without O(W * H) full-sheet fallback scan (even in unoptimized debug builds < 5s, < 0.4s in release)
+        // Must complete fast without O(W * H) full-sheet fallback scan (< 2s in release, < 30s in unoptimized/QEMU debug builds)
+        let max_secs = if cfg!(debug_assertions) { 30.0 } else { 2.0 };
         assert!(
-            elapsed.as_secs_f64() < 6.0,
-            "multi-page packing regressed ({res}px, tpu={tpu}): took {elapsed:?}"
+            elapsed.as_secs_f64() < max_secs,
+            "multi-page packing regressed ({res}px, tpu={tpu}): took {elapsed:?} (limit {max_secs}s)"
         );
         let _ = verify_atlas_no_pixel_overlap(&atlas, true);
         let out_mesh = &atlas.meshes()[0];
