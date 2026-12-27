@@ -18,6 +18,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use glam::{Vec2, Vec3};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 
 use crate::param::ParamCallback;
 use crate::types::{ChartOptions, ChartType};
@@ -792,7 +794,7 @@ impl XaQuality {
             let disc = libm::sqrtf(square(a - c) + 4.0 * square(b));
             let sigma1 = libm::sqrtf(0.5_f32 * (a + c - disc).max(0.0_f32));
             let sigma2 = libm::sqrtf(0.5_f32 * (a + c + disc).max(0.0_f32));
-            let rms_stretch = libm::sqrtf((a + c) * 0.5_f32);
+            let rms_stretch = libm::sqrtf(f32::midpoint(a, c));
             self.stretch_metric += square(rms_stretch) * geom_area;
             self.max_stretch_metric = self.max_stretch_metric.max(sigma2);
             if !is_zero(sigma1, 0.000_001_f32) {
@@ -1238,18 +1240,57 @@ impl XaParamMeshResult {
         let face_groups = XaMeshFaceGroups::compute(source_mesh);
         let invalid_geometry = XaInvalidMeshGeometry::extract(source_mesh, &face_groups);
         let group_count = face_groups.face_counts.len();
-        let mut chart_groups = Vec::with_capacity(group_count);
-        let mut boundary_grid = XaUniformGrid2::default();
-        for g in 0..group_count {
-            let g_faces = face_groups.collect_group_faces(g);
-            chart_groups.push(XaParamChartGroup::compute(
-                source_mesh,
-                &g_faces,
-                options,
-                &mut boundary_grid,
-                external_param,
-            ));
-        }
+
+        #[cfg(feature = "parallel")]
+        let chart_groups =
+            if external_param.is_none() && options.param_func.is_none() && group_count > 1 {
+                (0..group_count)
+                    .into_par_iter()
+                    .map(|g| {
+                        let g_faces = face_groups.collect_group_faces(g);
+                        let mut boundary_grid = XaUniformGrid2::default();
+                        XaParamChartGroup::compute(
+                            source_mesh,
+                            &g_faces,
+                            options,
+                            &mut boundary_grid,
+                            &mut None,
+                        )
+                    })
+                    .collect()
+            } else {
+                let mut groups = Vec::with_capacity(group_count);
+                let mut boundary_grid = XaUniformGrid2::default();
+                for g in 0..group_count {
+                    let g_faces = face_groups.collect_group_faces(g);
+                    groups.push(XaParamChartGroup::compute(
+                        source_mesh,
+                        &g_faces,
+                        options,
+                        &mut boundary_grid,
+                        external_param,
+                    ));
+                }
+                groups
+            };
+
+        #[cfg(not(feature = "parallel"))]
+        let chart_groups = {
+            let mut groups = Vec::with_capacity(group_count);
+            let mut boundary_grid = XaUniformGrid2::default();
+            for g in 0..group_count {
+                let g_faces = face_groups.collect_group_faces(g);
+                groups.push(XaParamChartGroup::compute(
+                    source_mesh,
+                    &g_faces,
+                    options,
+                    &mut boundary_grid,
+                    external_param,
+                ));
+            }
+            groups
+        };
+
         Self {
             invalid_geometry,
             chart_groups,

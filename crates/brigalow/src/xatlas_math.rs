@@ -770,7 +770,7 @@ impl<'a> XaBvh<'a> {
                 continue;
             }
             let split_dim = bc.max_dimension();
-            let split_coord = 0.5_f32 * (bc.min[split_dim] + bc.max[split_dim]);
+            let split_coord = f32::midpoint(bc.min[split_dim], bc.max[split_dim]);
             let mut mid = start;
             for i in start..end {
                 let c = object_aabbs[object_ids[i as usize] as usize].centroid();
