@@ -375,6 +375,7 @@ impl Atlas {
     }
 
     /// Parameterized output meshes (`len == added_mesh_count` once `pack_charts` completes; `0` if cancelled).
+    #[must_use = "returns the packed output meshes"]
     #[inline]
     pub fn meshes(&self) -> &[Mesh] {
         &self.output_meshes
