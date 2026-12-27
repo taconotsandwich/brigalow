@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "brigalow"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "glam",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "brigalow-ffi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "brigalow",
  "bytemuck",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "brigalow-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "brigalow",
  "bytemuck",
