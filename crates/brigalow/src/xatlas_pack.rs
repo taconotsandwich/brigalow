@@ -301,13 +301,13 @@ impl XaSparseBitImage {
 impl XaBitImage {
     fn new(w: u32, h: u32) -> Self {
         let rs = (w + 63) >> 6;
-        // Allocate +1 trailing zero word so branchless `(data[idx] & lo) | (data[idx + 1] & hi)`
-        // stays strictly in-bounds even on the final word of the final row (where `hi == 0`).
+        // Allocate +2 trailing zero words so branchless 2-word and 3-word solid collision checks
+        // stay strictly in-bounds even on the final word of the final row (where unused masks == 0).
         Self {
             width: w,
             height: h,
             row_stride: rs,
-            data: vec![0_u64; (rs as usize) * (h as usize) + 1],
+            data: vec![0_u64; (rs as usize) * (h as usize) + 2],
         }
     }
 
@@ -321,7 +321,7 @@ impl XaBitImage {
 
     fn resize(&mut self, w: u32, h: u32, discard: bool) {
         let rs = (w + 63) >> 6;
-        let needed = (rs as usize) * (h as usize) + 1;
+        let needed = (rs as usize) * (h as usize) + 2;
         if discard {
             self.data.resize(needed, 0_u64);
             self.data[..needed].fill(0_u64);
@@ -487,6 +487,72 @@ impl XaBitImage {
         }
         while y < limit {
             if ((data[idx] & lo) | (data[idx + 1] & hi)) != 0 {
+                return false;
+            }
+            idx += self_rs;
+            y += 1;
+        }
+        true
+    }
+
+    /// Branchless in-bounds collision check for solid rectangles with `1 <= cw <= 128` and
+    /// `offset_x + cw <= self.width`, `offset_y + ch <= self.height`.
+    #[inline]
+    fn can_blit_solid_u128_inbounds(&self, cw: u32, ch: u32, offset_x: u32, offset_y: u32) -> bool {
+        let self_rs = self.row_stride as usize;
+        let data = self.data.as_slice();
+        let bit_off = offset_x & 63;
+        let lo = (if cw >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << cw) - 1
+        }) << bit_off;
+        let rem = cw.saturating_sub(64 - bit_off);
+        let mid_m = if rem == 0 {
+            0_u64
+        } else if rem >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << rem) - 1
+        };
+        let hi = if rem <= 64 {
+            0_u64
+        } else {
+            (1_u64 << (rem - 64)) - 1
+        };
+        let base = (offset_y as usize) * self_rs + ((offset_x >> 6) as usize);
+        let rows = ch as usize;
+
+        let mid_idx = base + (rows >> 1) * self_rs;
+        if ((data[mid_idx] & lo) | (data[mid_idx + 1] & mid_m) | (data[mid_idx + 2] & hi)) != 0 {
+            return false;
+        }
+        let last_idx = base + (rows - 1) * self_rs;
+        if (((data[base] | data[last_idx]) & lo)
+            | ((data[base + 1] | data[last_idx + 1]) & mid_m)
+            | ((data[base + 2] | data[last_idx + 2]) & hi))
+            != 0
+        {
+            return false;
+        }
+        let mut idx = base + self_rs;
+        let mut y = 1_usize;
+        let limit = rows.saturating_sub(1);
+        while y + 4 <= limit {
+            let i1 = idx + self_rs;
+            let i2 = i1 + self_rs;
+            let i3 = i2 + self_rs;
+            let a0 = data[idx] | data[i1] | data[i2] | data[i3];
+            let a1 = data[idx + 1] | data[i1 + 1] | data[i2 + 1] | data[i3 + 1];
+            let a2 = data[idx + 2] | data[i1 + 2] | data[i2 + 2] | data[i3 + 2];
+            if ((a0 & lo) | (a1 & mid_m) | (a2 & hi)) != 0 {
+                return false;
+            }
+            idx = i3 + self_rs;
+            y += 4;
+        }
+        while y < limit {
+            if ((data[idx] & lo) | (data[idx + 1] & mid_m) | (data[idx + 2] & hi)) != 0 {
                 return false;
             }
             idx += self_rs;
@@ -848,6 +914,11 @@ impl XaAtlasImage {
         let w = image.width;
         let h = image.height;
         let rs = image.row_stride as usize;
+        let img_val = chart_index | IMAGE_HAS_CHART_INDEX_BIT;
+        let bil_val = img_val | IMAGE_IS_BILINEAR_BIT;
+        let pad_val = img_val | IMAGE_IS_PADDING_BIT;
+        let x_inbounds = offset_x >= 0
+            && (offset_x as u32).saturating_add(w) <= (atlas_w.max(0) as u32).min(self.width);
         for y in 0..h {
             let yy = (y as i32) + offset_y;
             if yy < 0 || yy >= atlas_h || (yy as u32) >= self.height {
@@ -859,11 +930,16 @@ impl XaAtlasImage {
                 let w_img = image.data[row_off + sw];
                 let w_bil = image_bilinear.map_or(0_u64, |ib| ib.data[row_off + sw]);
                 let w_pad = image_padding.map_or(0_u64, |ip| ip.data[row_off + sw]);
+                let x_base = (sw as u32) * 64;
+                if x_inbounds && w_img == u64::MAX && x_base + 64 <= w {
+                    let xx = (x_base as usize) + (offset_x as usize);
+                    self.data[dst_row + xx..dst_row + xx + 64].fill(img_val);
+                    continue;
+                }
                 let mut any = w_img | w_bil | w_pad;
                 if any == 0 {
                     continue;
                 }
-                let x_base = (sw as u32) * 64;
                 while any != 0 {
                     let tz = any.trailing_zeros();
                     let x = x_base + tz;
@@ -872,11 +948,11 @@ impl XaAtlasImage {
                         if xx >= 0 && xx < atlas_w && (xx as u32) < self.width {
                             let bit = 1_u64 << tz;
                             let val = if (w_img & bit) != 0 {
-                                chart_index | IMAGE_HAS_CHART_INDEX_BIT
+                                img_val
                             } else if (w_bil & bit) != 0 {
-                                chart_index | IMAGE_HAS_CHART_INDEX_BIT | IMAGE_IS_BILINEAR_BIT
+                                bil_val
                             } else {
-                                chart_index | IMAGE_HAS_CHART_INDEX_BIT | IMAGE_IS_PADDING_BIT
+                                pad_val
                             };
                             self.data[dst_row + (xx as usize)] = val;
                         }
@@ -1269,7 +1345,7 @@ pub fn pack_and_build_xatlas_meshes(
     let mut no_free_caches: Vec<XaNoFreeCache> = Vec::new();
     let mut atlas_images: Vec<XaAtlasImage> = Vec::new();
     let mut atlas_sizes: Vec<(i32, i32)> = vec![(0, 0)];
-    let use_rect_cache = max_resolution > 0 && max_resolution <= 4096;
+    let use_rect_cache = max_resolution > 0 && max_resolution <= 1024;
 
     let mut chart_img = XaBitImage::default();
     let mut chart_img_bil = XaBitImage::default();
@@ -1322,6 +1398,10 @@ pub fn pack_and_build_xatlas_meshes(
                 });
             }
             if options.bilinear {
+                chart_img.copy_to(&mut chart_img_bil);
+                if options.rotate_charts {
+                    chart_img_rot.copy_to(&mut chart_img_bil_rot);
+                }
                 bilinear_expand(
                     ch,
                     &chart_img,
@@ -1605,6 +1685,43 @@ fn add_chart_to_bitimage(
     let w = image.width;
     let h = image.height;
     let rs = image.row_stride as usize;
+    if offset_x >= 0
+        && offset_y >= 0
+        && (offset_x as u32).saturating_add(w) <= (atlas_w.max(0) as u32).min(atlas_bi.width)
+        && (offset_y as u32).saturating_add(h) <= (atlas_h.max(0) as u32).min(atlas_bi.height)
+    {
+        let ox = offset_x as u32;
+        let oy = offset_y as usize;
+        let dst_rs = atlas_bi.row_stride as usize;
+        let word_off = (ox >> 6) as usize;
+        let bit_off = ox & 63;
+        if bit_off == 0 {
+            for y in 0..(h as usize) {
+                let src_row = y * rs;
+                let dst_row = (oy + y) * dst_rs + word_off;
+                for sw in 0..rs {
+                    atlas_bi.data[dst_row + sw] |= image.data[src_row + sw];
+                }
+            }
+        } else {
+            let inv = 64 - bit_off;
+            for y in 0..(h as usize) {
+                let src_row = y * rs;
+                let dst_row = (oy + y) * dst_rs + word_off;
+                for sw in 0..rs {
+                    let word = image.data[src_row + sw];
+                    if word != 0 {
+                        atlas_bi.data[dst_row + sw] |= word << bit_off;
+                        let hi = word >> inv;
+                        if hi != 0 {
+                            atlas_bi.data[dst_row + sw + 1] |= hi;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     for y in 0..h {
         let yy = (y as i32) + offset_y;
         if yy < 0 || yy >= atlas_h {
@@ -1668,21 +1785,6 @@ fn bilinear_expand(
         let mut prev_carry = 0_u64;
         for sw in 0..rs {
             let src_word = source.data[row_off + sw];
-            if src_word != 0 {
-                dest.data[row_off + sw] |= src_word;
-                if let Some(ref mut dr) = dest_rot {
-                    let mut wbits = src_word;
-                    let x_base = (sw as u32) * 64;
-                    while wbits != 0 {
-                        let tz = wbits.trailing_zeros();
-                        let x = x_base + tz;
-                        if x < w {
-                            dr.set(y as u32, x);
-                        }
-                        wbits &= wbits - 1;
-                    }
-                }
-            }
             let mut v = src_word;
             if y0 != y {
                 v |= source.data[y0 * rs + sw];
@@ -2083,6 +2185,71 @@ fn find_chart_location_random(
         return result;
     }
 
+    let solid_u128_both = chart_bi.is_solid_rect
+        && cw0 > 0
+        && ch0 > 0
+        && cw0 <= 128
+        && (!rotate || ch0 <= 128)
+        && max_resolution > 0
+        && !block_align
+        && x_range0 > 0
+        && y_range0 > 0
+        && (!rotate || (x_range1 > 0 && y_range1 > 0))
+        && (max_resolution <= atlas_bi.width)
+        && (max_resolution <= atlas_bi.height);
+
+    // Branchless hot path for solid rectangles 65..=128px wide on fixed-resolution pages.
+    if solid_u128_both {
+        let cw_arr = [cw0, ch0];
+        let ch_arr = [ch0, cw0];
+        let fx_arr = [fx0, fx1];
+        let fy_arr = [fy0, fy1];
+        let allow_arr = [allow_unrot, allow_rot];
+        let wh_area = i64::from(w) * i64::from(h);
+        let mut result = false;
+        let mut best_metric = i64::MAX;
+
+        for _ in 0..attempts {
+            let r = if rotate {
+                (local_rng.next_u32() & 1) as usize
+            } else {
+                0_usize
+            };
+            let x = fx_arr[r].rem(local_rng.next_u32()) as i32;
+            let y = fy_arr[r].rem(local_rng.next_u32()) as i32;
+            if !allow_arr[r] {
+                continue;
+            }
+            let cw = cw_arr[r];
+            let ch = ch_arr[r];
+            let extent_x = i64::from(w.max(x + cw));
+            let extent_y = i64::from(h.max(y + ch));
+            let area = extent_x * extent_y;
+            let extents = extent_x.max(extent_y);
+            let metric = extents * extents + area;
+            if metric > best_metric {
+                continue;
+            }
+            if metric == best_metric && x.min(y) > (*best_x).min(*best_y) {
+                continue;
+            }
+            if atlas_bi.can_blit_solid_u128_inbounds(cw as u32, ch as u32, x as u32, y as u32) {
+                result = true;
+                best_metric = metric;
+                *best_x = x;
+                *best_y = y;
+                *best_w = cw;
+                *best_h = ch;
+                *best_r = if rotate { r as i32 } else { 0 };
+                if area == wh_area {
+                    break;
+                }
+            }
+        }
+        *rng = local_rng;
+        return result;
+    }
+
     let wh_area = i64::from(w) * i64::from(h);
     let mut result = false;
     let mut best_metric = i64::MAX;
@@ -2377,6 +2544,9 @@ mod tests {
                         atlas.can_blit_solid_u64_inbounds(mask, ch, ox, oy),
                         expected
                     );
+                }
+                if solid && cw <= 128 && ox + cw <= atlas.width && oy + ch <= atlas.height {
+                    assert_eq!(atlas.can_blit_solid_u128_inbounds(cw, ch, ox, oy), expected);
                 }
             }
         }
