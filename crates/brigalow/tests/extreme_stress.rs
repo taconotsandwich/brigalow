@@ -652,8 +652,15 @@ fn multipage_dense_city_and_station_packing_stays_subsecond_and_overlap_free() {
             "expected multi-page split (>= {min_pages} pages), got {}",
             atlas.atlas_count()
         );
-        // Must complete fast without O(W * H) full-sheet fallback scan (< 2s in release, < 30s in unoptimized/QEMU debug builds)
-        let max_secs = if cfg!(debug_assertions) { 30.0 } else { 2.0 };
+        // Must complete fast without O(W * H) full-sheet fallback scan (< 2s native release,
+        // < 10s under QEMU user-mode emulation, < 30s in unoptimized debug builds).
+        let max_secs = if cfg!(debug_assertions) {
+            30.0
+        } else if std::env::var_os("BRIGALOW_QEMU").is_some() {
+            10.0
+        } else {
+            2.0
+        };
         assert!(
             elapsed.as_secs_f64() < max_secs,
             "multi-page packing regressed ({res}px, tpu={tpu}): took {elapsed:?} (limit {max_secs}s)"
