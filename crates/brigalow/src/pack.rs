@@ -2481,29 +2481,36 @@ mod scanline_raster_parity_tests {
     #[test]
     fn scanline_interval_rasterizer_is_bit_exact_with_naive_aabb_across_1000_triangles() {
         let mut rng = KissRng::new();
-        let mut fast_img = BitImage::new(256, 256);
-        let mut ref_img = BitImage::new(256, 256);
-        for t in 0..1000_u32 {
-            fast_img.reset_zero(256, 256);
-            ref_img.reset_zero(256, 256);
+        let (grid, tri_count, huge_dim, huge_count) = if cfg!(miri) {
+            (64_u32, 15_u32, 128_u32, 3_u32)
+        } else {
+            (256_u32, 1000_u32, 4096_u32, 120_u32)
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let grid_f = (grid as f32) - 0.01;
+        let mut fast_img = BitImage::new(grid, grid);
+        let mut ref_img = BitImage::new(grid, grid);
+        for t in 0..tri_count {
+            fast_img.reset_zero(grid, grid);
+            ref_img.reset_zero(grid, grid);
             let rf = |r: &mut KissRng| -> f32 {
                 #[allow(clippy::cast_precision_loss)]
                 {
-                    ((r.next_u32() & 0xFFFF) as f32) * (255.99 / 65535.0)
+                    ((r.next_u32() & 0xFFFF) as f32) * (grid_f / 65535.0)
                 }
             };
             let (a, b, c) = match t % 5 {
                 0 => (
                     Vec2::new(0.01, 0.02),
-                    Vec2::new(255.9, 255.8),
+                    Vec2::new(grid_f - 0.09, grid_f - 0.19),
                     Vec2::new(0.03, 0.09),
                 ),
                 1 => {
                     let y = rf(&mut rng);
                     (
                         Vec2::new(2.3, y),
-                        Vec2::new(250.7, y + 1.0e-4),
-                        Vec2::new(120.0, y + 0.4),
+                        Vec2::new(grid_f - 5.29, y + 1.0e-4),
+                        Vec2::new(grid_f * 0.47, y + 0.4),
                     )
                 }
                 _ => (
@@ -2521,15 +2528,17 @@ mod scanline_raster_parity_tests {
             );
         }
 
-        // Verify 120 skinny 4096x4096 diagonal triangles complete instantaneously
-        let mut huge = BitImage::new(4096, 4096);
-        for k in 0..120_u32 {
+        // Verify skinny diagonal triangles complete instantaneously
+        let mut huge = BitImage::new(huge_dim, huge_dim);
+        #[allow(clippy::cast_precision_loss)]
+        let huge_max = (huge_dim as f32) - 0.5;
+        for k in 0..huge_count {
             #[allow(clippy::cast_precision_loss)]
             let off = (k as f32) * 0.25;
             let ok = rasterize_triangle_conservative(
                 &mut huge,
                 Vec2::new(0.1, 0.1 + off),
-                Vec2::new(4095.5, 4095.2),
+                Vec2::new(huge_max, huge_max - 0.3),
                 Vec2::new(0.4 + off, 0.2),
             );
             assert!(ok);

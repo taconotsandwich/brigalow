@@ -43,7 +43,7 @@ jobs:
           WBG_VER=$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
           cargo install wasm-bindgen-cli --version "${WBG_VER}" --locked
           mkdir -p ts/pkg
-          /tmp/wasi-sdk-24.0-x86_64-linux/bin/clang++ --target=wasm32-wasi --sysroot=/tmp/wasi-sdk-24.0-x86_64-linux/share/wasi-sysroot -std=c++17 -O3 -msimd128 -fno-exceptions -fno-rtti -DXA_MULTITHREADED=0 -mexec-model=reactor -Wl,--export-dynamic -Icpp_xatlas_oracle cpp_xatlas_oracle/xatlas_st.cpp cpp_xatlas_oracle/xatlas_oracle_wasi.cpp -o ts/pkg/cpp_xatlas_oracle.wasm
+          /tmp/wasi-sdk-24.0-x86_64-linux/bin/clang++ --target=wasm32-wasi --sysroot=/tmp/wasi-sdk-24.0-x86_64-linux/share/wasi-sysroot -std=c++17 -O3 -msimd128 -fno-exceptions -fno-rtti -DXA_MULTITHREADED=0 -DXATLAS_C_API=1 -mexec-model=reactor -Wl,--export-dynamic -Icpp_xatlas_oracle cpp_xatlas_oracle/xatlas_st.cpp cpp_xatlas_oracle/xatlas_oracle_wasi.cpp -o ts/pkg/cpp_xatlas_oracle.wasm
           RUSTFLAGS="-C target-feature=+simd128" cargo build --locked -p brigalow-wasm --features stress-bench --target wasm32-unknown-unknown --release
           wasm-bindgen target/wasm32-unknown-unknown/release/brigalow_wasm.wasm --target nodejs --out-dir ts/pkg
           npm install --prefix ts --no-audit --no-fund
