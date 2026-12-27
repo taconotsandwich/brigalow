@@ -56,9 +56,19 @@ mod mesh;
 pub mod pack;
 #[cfg(feature = "alloc")]
 pub mod param;
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", test))]
 mod segment;
 pub mod types;
+#[cfg(feature = "alloc")]
+mod xatlas_math;
+#[cfg(feature = "alloc")]
+mod xatlas_mesh;
+#[cfg(feature = "alloc")]
+mod xatlas_pack;
+#[cfg(feature = "alloc")]
+mod xatlas_param;
+#[cfg(feature = "alloc")]
+mod xatlas_segment;
 
 #[cfg(feature = "alloc")]
 pub use pack::{align_to_block4, next_power_of_two_u32, BitImage, KissRng};
@@ -73,17 +83,13 @@ pub use types::{
 pub use types::{Chart, Mesh};
 
 #[cfg(feature = "alloc")]
-use glam::Vec2;
-#[cfg(feature = "alloc")]
 use mesh::InternalMesh;
 #[cfg(feature = "alloc")]
-use pack::pack_and_build_meshes;
+use xatlas_mesh::XaMesh;
 #[cfg(feature = "alloc")]
-use param::{
-    apply_custom_param_fn, parameterize_segmented_chart, FlatParamChart, ParameterizedChart,
-};
+use xatlas_pack::{pack_and_build_xatlas_meshes, XaComputedMesh};
 #[cfg(feature = "alloc")]
-use segment::{append_uv_mesh_flat_charts, segment_mesh_charts};
+use xatlas_param::{XaParamMeshResult, XaUvMeshResult};
 
 /// Stateful UV parameterization and atlas-packing context matching `xatlas::Atlas`.
 ///
@@ -94,9 +100,7 @@ use segment::{append_uv_mesh_flat_charts, segment_mesh_charts};
 #[cfg(feature = "alloc")]
 pub struct Atlas {
     input_meshes: Vec<InternalMesh>,
-    param_charts: Vec<FlatParamChart>,
-    param_faces: Vec<u32>,
-    param_face_uvs: Vec<[Vec2; 3]>,
+    computed_meshes: Vec<XaComputedMesh>,
     charts_computed: bool,
     output_meshes: Vec<Mesh>,
     image: Vec<u32>,
@@ -139,9 +143,7 @@ impl Atlas {
     pub fn new() -> Self {
         Self {
             input_meshes: Vec::new(),
-            param_charts: Vec::new(),
-            param_faces: Vec::new(),
-            param_face_uvs: Vec::new(),
+            computed_meshes: Vec::new(),
             charts_computed: false,
             output_meshes: Vec::new(),
             image: Vec::new(),
@@ -206,9 +208,7 @@ impl Atlas {
         mut external_param: Option<ParamCallback<'_>>,
     ) {
         self.clear_packed_outputs();
-        self.param_charts = Vec::new();
-        self.param_faces = Vec::new();
-        self.param_face_uvs = Vec::new();
+        self.computed_meshes = Vec::new();
         self.charts_computed = false;
 
         if !self.report_progress(ProgressCategory::AddMesh, 0) {
@@ -223,77 +223,35 @@ impl Atlas {
         }
 
         let total_meshes = self.input_meshes.len().max(1);
-        let mut all_charts: Vec<FlatParamChart> = Vec::new();
-        let mut all_faces: Vec<u32> = Vec::new();
-        let mut all_face_uvs: Vec<[Vec2; 3]> = Vec::new();
+        let mut computed_meshes = Vec::with_capacity(self.input_meshes.len());
+        let mut total_charts = 0_usize;
 
         for mi in 0..self.input_meshes.len() {
-            self.input_meshes[mi]
-                .rebuild_adjacencies(options.use_input_mesh_uvs, options.fix_winding);
-            if self.input_meshes[mi].is_uv_mesh {
-                append_uv_mesh_flat_charts(
-                    mi,
-                    &self.input_meshes[mi],
-                    &mut all_charts,
-                    &mut all_faces,
-                    &mut all_face_uvs,
+            let im = &self.input_meshes[mi];
+            if im.is_uv_mesh {
+                let uvs = im.input_uvs.as_deref().unwrap_or(&[]);
+                let flat_indices: Vec<u32> = im
+                    .tri_orig_verts
+                    .iter()
+                    .flat_map(|t| t.iter().copied())
+                    .collect();
+                let res = XaUvMeshResult::compute(
+                    uvs,
+                    &flat_indices,
+                    &im.tri_ignored,
+                    &im.tri_material,
+                    im.has_materials,
                 );
+                total_charts += res.charts.len();
+                computed_meshes.push(XaComputedMesh::UvMesh(res));
             } else {
-                let mesh_charts: Vec<ParameterizedChart> = {
-                    let im = &self.input_meshes[mi];
-                    let segs = segment_mesh_charts(mi, im, options);
-
-                    #[cfg(feature = "parallel")]
-                    let mut charts: Vec<ParameterizedChart> = if options.param_func.is_none()
-                        && external_param.is_none()
-                        && segs.len() >= 4
-                    {
-                        use rayon::prelude::*;
-                        segs.into_par_iter()
-                            .flat_map_iter(|s| parameterize_segmented_chart(s, im, options))
-                            .collect()
-                    } else {
-                        segs.into_iter()
-                            .flat_map(|s| parameterize_segmented_chart(s, im, options))
-                            .collect()
-                    };
-
-                    #[cfg(not(feature = "parallel"))]
-                    let mut charts: Vec<ParameterizedChart> = segs
-                        .into_iter()
-                        .flat_map(|s| parameterize_segmented_chart(s, im, options))
-                        .collect();
-
-                    if let Some(cb) = external_param.as_deref_mut() {
-                        for c in &mut charts {
-                            apply_custom_param_fn(c, im, cb);
-                        }
-                    }
-                    charts
-                };
-                let add_faces: usize = mesh_charts.iter().map(|c| c.faces.len()).sum();
-                all_charts.reserve(mesh_charts.len());
-                all_faces.reserve(add_faces);
-                all_face_uvs.reserve(add_faces);
-                for c in mesh_charts {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let face_start = all_faces.len() as u32;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let face_len = c.faces.len() as u32;
-                    all_faces.extend_from_slice(&c.faces);
-                    all_face_uvs.extend_from_slice(&c.face_uvs);
-                    #[allow(clippy::cast_possible_truncation)]
-                    all_charts.push(FlatParamChart {
-                        mesh_index: c.mesh_index as u32,
-                        material: c.material,
-                        chart_type: c.chart_type,
-                        face_start,
-                        face_len,
-                        parametric_area_2d: c.parametric_area_2d,
-                    });
+                let xa_mesh = XaMesh::from_internal_mesh(im);
+                let res = XaParamMeshResult::compute(&xa_mesh, options, &mut external_param);
+                for grp in &res.chart_groups {
+                    total_charts += grp.charts.len();
                 }
+                computed_meshes.push(XaComputedMesh::Mesh3D(res));
             }
-            self.input_meshes[mi].release_transient_topology();
 
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let pct = (((mi + 1) * 100) / total_meshes) as i32;
@@ -302,17 +260,11 @@ impl Atlas {
             }
         }
 
-        all_charts.shrink_to_fit();
-        all_faces.shrink_to_fit();
-        all_face_uvs.shrink_to_fit();
-
         #[allow(clippy::cast_possible_truncation)]
         {
-            self.chart_count = all_charts.len() as u32;
+            self.chart_count = total_charts as u32;
         }
-        self.param_charts = all_charts;
-        self.param_faces = all_faces;
-        self.param_face_uvs = all_face_uvs;
+        self.computed_meshes = computed_meshes;
         self.charts_computed = true;
     }
 
@@ -326,13 +278,7 @@ impl Atlas {
         if !self.report_progress(ProgressCategory::PackCharts, 0) {
             return;
         }
-        let packed = pack_and_build_meshes(
-            &self.input_meshes,
-            &self.param_charts,
-            &self.param_faces,
-            &self.param_face_uvs,
-            options,
-        );
+        let packed = pack_and_build_xatlas_meshes(&mut self.computed_meshes, options);
         if !self.report_progress(ProgressCategory::PackCharts, 100) {
             return;
         }
