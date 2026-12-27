@@ -40,14 +40,274 @@ struct XaBitImage {
     data: Vec<u64>,
 }
 
+/// Exact division-free `u32 % d` for all `v: u32` and all `d in 2..=u32::MAX` using pure 64-bit
+/// Barrett reduction (`q = (v * floor(2^32 / d)) >> 32`, `r = v - q * d`, `if r >= d { r -= d }`).
+#[derive(Copy, Clone)]
+struct FastModU64 {
+    d: u32,
+    m: u64,
+}
+
+impl FastModU64 {
+    #[inline]
+    const fn new(d: u32) -> Self {
+        let ds = if d < 2 { 2 } else { d };
+        Self {
+            d: ds,
+            m: (1_u64 << 32) / (ds as u64),
+        }
+    }
+
+    #[inline]
+    const fn rem(self, v: u32) -> u32 {
+        let q = ((v as u64) * self.m) >> 32;
+        let r = v - (q as u32) * self.d;
+        if r >= self.d {
+            r - self.d
+        } else {
+            r
+        }
+    }
+}
+
+/// Compact non-zero word list of a `XaBitImage` for bit-identical, early-reject `can_blit`.
+#[derive(Default)]
+struct XaSparseBitImage {
+    width: u32,
+    height: u32,
+    /// `true` iff every pixel in `[0..width) x [0..height)` is set (`1`).
+    is_solid_rect: bool,
+    /// `(y, sw, word)` entries with `word != 0`, ordered to reject collisions in minimal loads.
+    words: Vec<(u32, u32, u64)>,
+    /// Guaranteed inscribed solid pixel rectangle `(sw, sh)` of all-`1` bits inside this chart.
+    /// Any valid placement on a fixed-resolution page must land on an all-`0` `sw x sh` pixel
+    /// rectangle; `(0, 0)` disables exact rectangle pre-rejection.
+    solid_w: u32,
+    solid_h: u32,
+}
+
+fn max_consecutive_ones_in_words(words: &[u64]) -> u32 {
+    let mut best = 0_u32;
+    let mut cur = 0_u32;
+    for &w in words {
+        if w == u64::MAX {
+            cur += 64;
+            best = best.max(cur);
+        } else if w == 0 {
+            cur = 0;
+        } else {
+            if w.trailing_zeros() == 0 {
+                let lo = (!w).trailing_zeros();
+                best = best.max(cur + lo);
+            }
+            let mut rem = w;
+            while rem != 0 {
+                let shift = rem.trailing_zeros();
+                rem >>= shift;
+                let run = (!rem).trailing_zeros();
+                best = best.max(run);
+                if run == 64 {
+                    break;
+                }
+                rem >>= run;
+            }
+            cur = (!w).leading_zeros();
+        }
+    }
+    best
+}
+
+fn compute_solid_pixel_rect(img: &XaBitImage, scratch: &mut Vec<u64>) -> (u32, u32) {
+    if img.width < 4 || img.height < 4 {
+        return (0, 0);
+    }
+    let rs = img.row_stride as usize;
+    let h = img.height as usize;
+    let mut y_top = h;
+    let mut y_bot = 0_usize;
+    for y in 0..h {
+        let row = &img.data[y * rs..(y + 1) * rs];
+        if row.iter().any(|&w| w != 0) {
+            if y_top == h {
+                y_top = y;
+            }
+            y_bot = y + 1;
+        }
+    }
+    if y_top >= y_bot || (y_bot - y_top) < 4 {
+        return (0, 0);
+    }
+    let span = y_bot - y_top;
+    let candidates = [
+        (y_top, y_bot),
+        (y_top + 1, y_bot.saturating_sub(1)),
+        (y_top + span / 8, y_bot - span / 8),
+        (y_top + span / 4, y_bot - span / 4),
+    ];
+    let mut best_sw = 0_u32;
+    let mut best_sh = 0_u32;
+    let mut best_area = 0_u32;
+    scratch.resize(rs, 0_u64);
+    for (y0, y1) in candidates {
+        if y1 <= y0 || (y1 - y0) < 4 {
+            continue;
+        }
+        scratch.copy_from_slice(&img.data[y0 * rs..(y0 + 1) * rs]);
+        for y in (y0 + 1)..y1 {
+            let row = &img.data[y * rs..(y + 1) * rs];
+            let mut any = 0_u64;
+            for sw in 0..rs {
+                scratch[sw] &= row[sw];
+                any |= scratch[sw];
+            }
+            if any == 0 {
+                break;
+            }
+        }
+        let sw_run = max_consecutive_ones_in_words(scratch);
+        if sw_run >= 4 {
+            let sh = (y1 - y0) as u32;
+            let area = sw_run * sh;
+            if area > best_area {
+                best_area = area;
+                best_sw = sw_run;
+                best_sh = sh;
+            }
+        }
+    }
+    (best_sw, best_sh)
+}
+
+/// Monotonic Pareto frontier of `(sw, sh)` pixel rectangles known not to exist anywhere free on a
+/// fixed-resolution `XaBitImage` page. Since occupancy bits are only ever set (never cleared),
+/// any future query `(w, h)` with `w >= fw && h >= fh` is provably impossible in O(frontier).
+#[derive(Default)]
+struct XaNoFreeCache {
+    frontier: Vec<(u32, u32)>,
+    /// `(sw, sh)` queries known to still have a free rect at `known_free_gen` so repeated
+    /// misses on a huge sparse page never re-scan the bitmap until a new chart lands on it.
+    known_free_gen: u32,
+    known_free: Vec<(u32, u32)>,
+}
+
+impl XaNoFreeCache {
+    #[inline]
+    fn on_page_modified(&mut self) {
+        self.known_free_gen = self.known_free_gen.wrapping_add(1);
+        self.known_free.clear();
+    }
+
+    #[inline]
+    fn is_ruled_out(&self, sw: u32, sh: u32) -> bool {
+        self.frontier.iter().any(|&(fw, fh)| sw >= fw && sh >= fh)
+    }
+
+    #[inline]
+    fn is_known_free(&self, sw: u32, sh: u32) -> bool {
+        self.known_free.iter().any(|&(kw, kh)| sw <= kw && sh <= kh)
+    }
+
+    fn record_impossible(&mut self, sw: u32, sh: u32) {
+        if self.is_ruled_out(sw, sh) {
+            return;
+        }
+        self.frontier.retain(|&(ow, oh)| !(ow >= sw && oh >= sh));
+        self.frontier.push((sw, sh));
+    }
+
+    fn record_free(&mut self, sw: u32, sh: u32) {
+        if self.is_known_free(sw, sh) {
+            return;
+        }
+        self.known_free.retain(|&(kw, kh)| !(kw <= sw && kh <= sh));
+        self.known_free.push((sw, sh));
+    }
+}
+
+fn is_full_solid_rect(img: &XaBitImage) -> bool {
+    if img.width == 0 || img.height == 0 {
+        return false;
+    }
+    let rs = img.row_stride as usize;
+    let rem = img.width & 63;
+    let tail_mask = if rem == 0 {
+        u64::MAX
+    } else {
+        (1_u64 << rem) - 1
+    };
+    for y in 0..(img.height as usize) {
+        let row = &img.data[y * rs..(y + 1) * rs];
+        for sw in 0..(rs - 1) {
+            if row[sw] != u64::MAX {
+                return false;
+            }
+        }
+        if row[rs - 1] != tail_mask {
+            return false;
+        }
+    }
+    true
+}
+
+impl XaSparseBitImage {
+    fn load_bit_image(&mut self, img: &XaBitImage, compute_solid: bool, scratch: &mut Vec<u64>) {
+        self.width = img.width;
+        self.height = img.height;
+        self.words.clear();
+        if is_full_solid_rect(img) {
+            self.is_solid_rect = true;
+            if compute_solid && img.width >= 4 && img.height >= 4 {
+                self.solid_w = img.width;
+                self.solid_h = img.height;
+            } else {
+                self.solid_w = 0;
+                self.solid_h = 0;
+            }
+            return;
+        }
+        self.is_solid_rect = false;
+        if compute_solid {
+            let (sw, sh) = compute_solid_pixel_rect(img, scratch);
+            self.solid_w = sw;
+            self.solid_h = sh;
+        } else {
+            self.solid_w = 0;
+            self.solid_h = 0;
+        }
+        let rs = img.row_stride as usize;
+        for y in 0..img.height {
+            let row = (y as usize) * rs;
+            for sw in 0..rs {
+                let w = img.data[row + sw];
+                if w != 0 {
+                    self.words.push((y, sw as u32, w));
+                }
+            }
+        }
+        let n = self.words.len();
+        if n > 2 {
+            // Put center word first, then bottom word, then top word for fast O(1) collision rejection
+            // without any heap allocations.
+            self.words.swap(0, n / 2);
+            self.words.swap(1, n - 1);
+            if n > 4 {
+                self.words.swap(2, n / 4);
+                self.words.swap(3, (3 * n) / 4);
+            }
+        }
+    }
+}
+
 impl XaBitImage {
     fn new(w: u32, h: u32) -> Self {
         let rs = (w + 63) >> 6;
+        // Allocate +1 trailing zero word so branchless `(data[idx] & lo) | (data[idx + 1] & hi)`
+        // stays strictly in-bounds even on the final word of the final row (where `hi == 0`).
         Self {
             width: w,
             height: h,
             row_stride: rs,
-            data: vec![0_u64; (rs as usize) * (h as usize)],
+            data: vec![0_u64; (rs as usize) * (h as usize) + 1],
         }
     }
 
@@ -61,7 +321,7 @@ impl XaBitImage {
 
     fn resize(&mut self, w: u32, h: u32, discard: bool) {
         let rs = (w + 63) >> 6;
-        let needed = (rs as usize) * (h as usize);
+        let needed = (rs as usize) * (h as usize) + 1;
         if discard {
             self.data.resize(needed, 0_u64);
             self.data[..needed].fill(0_u64);
@@ -103,6 +363,322 @@ impl XaBitImage {
             let idx = ((x >> 6) + y * self.row_stride) as usize;
             self.data[idx] |= 1_u64 << (x & 63);
         }
+    }
+
+    /// Exact bit-parallel check for whether `self` contains at least one `req_w x req_h`
+    /// all-zero pixel rectangle inside `[0..self.width) x [0..self.height)`.
+    fn has_free_rect(&self, req_w: u32, req_h: u32, h_scratch: &mut Vec<u64>) -> bool {
+        if req_w == 0 || req_h == 0 {
+            return true;
+        }
+        if req_w > self.width || req_h > self.height {
+            return false;
+        }
+        let rs = self.row_stride as usize;
+        let ch = self.height as usize;
+        let rw = req_w as usize;
+        let rh = req_h as usize;
+        let rem = self.width & 63;
+        let oob_mask = if rem == 0 {
+            0_u64
+        } else {
+            !((1_u64 << rem) - 1)
+        };
+        h_scratch.resize(ch * rs, 0_u64);
+
+        let mut streak = 0_usize;
+        for y in 0..ch {
+            let src = &self.data[y * rs..(y + 1) * rs];
+            let dst_off = y * rs;
+            let dst = &mut h_scratch[dst_off..dst_off + rs];
+            dst.copy_from_slice(src);
+            if oob_mask != 0 {
+                dst[rs - 1] |= oob_mask;
+            }
+
+            let mut cur_len = 1_usize;
+            while cur_len < rw {
+                let step = cur_len.min(rw - cur_len).min(63);
+                let inv = 64 - step;
+                for sw in 0..rs {
+                    let next_w = if sw + 1 < rs { dst[sw + 1] } else { u64::MAX };
+                    dst[sw] |= (dst[sw] >> step) | (next_w << inv);
+                }
+                cur_len += step;
+            }
+
+            let mut row_full = true;
+            for sw in 0..rs {
+                if dst[sw] != u64::MAX {
+                    row_full = false;
+                    break;
+                }
+            }
+            if row_full {
+                streak = 0;
+                continue;
+            }
+            streak += 1;
+            if streak >= rh {
+                let y_start = y + 1 - rh;
+                for sw in 0..rs {
+                    let mut acc = 0_u64;
+                    for yy in y_start..=y {
+                        acc |= h_scratch[yy * rs + sw];
+                        if acc == u64::MAX {
+                            break;
+                        }
+                    }
+                    if acc != u64::MAX {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Branchless in-bounds collision check for solid rectangles with `1 <= cw <= 64` and
+    /// `offset_x + cw <= self.width`, `offset_y + ch <= self.height`.
+    #[inline]
+    fn can_blit_solid_u64_inbounds(
+        &self,
+        row_mask: u64,
+        ch: u32,
+        offset_x: u32,
+        offset_y: u32,
+    ) -> bool {
+        let self_rs = self.row_stride as usize;
+        let data = self.data.as_slice();
+        let bit_off = offset_x & 63;
+        let shifted = u128::from(row_mask) << bit_off;
+        let lo = shifted as u64;
+        let hi = (shifted >> 64) as u64;
+        let base = (offset_y as usize) * self_rs + ((offset_x >> 6) as usize);
+        let rows = ch as usize;
+
+        // Check center row first: rejects ~95%+ of overlapping probes in a single pair load (`ldp`).
+        let mid_idx = base + (rows >> 1) * self_rs;
+        if ((data[mid_idx] & lo) | (data[mid_idx + 1] & hi)) != 0 {
+            return false;
+        }
+        // Check first and last rows next.
+        let last_idx = base + (rows - 1) * self_rs;
+        if (((data[base] | data[last_idx]) & lo) | ((data[base + 1] | data[last_idx + 1]) & hi))
+            != 0
+        {
+            return false;
+        }
+        // Check interior rows 4 at a time.
+        let mut idx = base + self_rs;
+        let mut y = 1_usize;
+        let limit = rows.saturating_sub(1);
+        while y + 4 <= limit {
+            let i1 = idx + self_rs;
+            let i2 = i1 + self_rs;
+            let i3 = i2 + self_rs;
+            let acc_lo = data[idx] | data[i1] | data[i2] | data[i3];
+            let acc_hi = data[idx + 1] | data[i1 + 1] | data[i2 + 1] | data[i3 + 1];
+            if ((acc_lo & lo) | (acc_hi & hi)) != 0 {
+                return false;
+            }
+            idx = i3 + self_rs;
+            y += 4;
+        }
+        while y < limit {
+            if ((data[idx] & lo) | (data[idx + 1] & hi)) != 0 {
+                return false;
+            }
+            idx += self_rs;
+            y += 1;
+        }
+        true
+    }
+
+    /// Fast-path bit-identical collision test for solid rectangular charts (`all bits 1 in 0..w x 0..h`).
+    #[inline]
+    fn can_blit_solid_rect(&self, cw: u32, ch: u32, offset_x: u32, offset_y: u32) -> bool {
+        let self_w = self.width;
+        let self_h = self.height;
+        if offset_x >= self_w || offset_y >= self_h || cw == 0 || ch == 0 {
+            return true;
+        }
+        let end_x = offset_x.saturating_add(cw).min(self_w);
+        let end_y = offset_y.saturating_add(ch).min(self_h);
+        let rows = (end_y - offset_y) as usize;
+        let self_rs = self.row_stride as usize;
+        let data = self.data.as_slice();
+        let w0 = (offset_x >> 6) as usize;
+        let w1 = ((end_x - 1) >> 6) as usize;
+        let start_mask = u64::MAX << (offset_x & 63);
+        let end_mask = u64::MAX >> (63 - ((end_x - 1) & 63));
+        let base = (offset_y as usize) * self_rs;
+
+        if w0 == w1 {
+            let mask = start_mask & end_mask;
+            // Single-load center-row reject eliminates ~95%+ of collisions on dense pages in 1 load.
+            let mid = rows >> 1;
+            if (data[base + mid * self_rs + w0] & mask) != 0 {
+                return false;
+            }
+            if ((data[base + w0] | data[base + (rows - 1) * self_rs + w0]) & mask) != 0 {
+                return false;
+            }
+            let mut y = 1_usize;
+            let limit = rows.saturating_sub(1);
+            let mut idx = base + self_rs + w0;
+            while y + 4 <= limit {
+                let acc = data[idx]
+                    | data[idx + self_rs]
+                    | data[idx + 2 * self_rs]
+                    | data[idx + 3 * self_rs];
+                if (acc & mask) != 0 {
+                    return false;
+                }
+                idx += 4 * self_rs;
+                y += 4;
+            }
+            while y < limit {
+                if (data[idx] & mask) != 0 {
+                    return false;
+                }
+                idx += self_rs;
+                y += 1;
+            }
+            return true;
+        }
+
+        if w0 + 1 == w1 {
+            let mid = rows >> 1;
+            let m_row = base + mid * self_rs;
+            if ((data[m_row + w0] & start_mask) | (data[m_row + w1] & end_mask)) != 0 {
+                return false;
+            }
+            let l_row = base + (rows - 1) * self_rs;
+            if (((data[base + w0] | data[l_row + w0]) & start_mask)
+                | ((data[base + w1] | data[l_row + w1]) & end_mask))
+                != 0
+            {
+                return false;
+            }
+            let mut y = 1_usize;
+            let limit = rows.saturating_sub(1);
+            let mut row = base + self_rs;
+            while y < limit {
+                if ((data[row + w0] & start_mask) | (data[row + w1] & end_mask)) != 0 {
+                    return false;
+                }
+                row += self_rs;
+                y += 1;
+            }
+            return true;
+        }
+
+        // Multi-word wide solid rectangle (> 64px across 3+ words).
+        let mid = rows >> 1;
+        for &check_y in &[mid, 0, rows - 1] {
+            let row = base + check_y * self_rs;
+            if (data[row + w0] & start_mask) != 0 || (data[row + w1] & end_mask) != 0 {
+                return false;
+            }
+            for sw in (w0 + 1)..w1 {
+                if data[row + sw] != 0 {
+                    return false;
+                }
+            }
+        }
+        let mut row = base + self_rs;
+        for _ in 1..rows.saturating_sub(1) {
+            if (data[row + w0] & start_mask) != 0 || (data[row + w1] & end_mask) != 0 {
+                return false;
+            }
+            for sw in (w0 + 1)..w1 {
+                if data[row + sw] != 0 {
+                    return false;
+                }
+            }
+            row += self_rs;
+        }
+        true
+    }
+
+    /// Exact bit-identical equivalent of `can_blit` using a pre-extracted non-zero word list.
+    ///
+    /// Both `self` and `sparse` maintain zero bits for all coordinates `x >= width`, and bits
+    /// landing past `self.width` or `self.height` are treated as unoccupied (matching
+    /// `xatlas::internal::BitImage::canBlit`).
+    #[inline]
+    fn can_blit_sparse(&self, sparse: &XaSparseBitImage, offset_x: u32, offset_y: u32) -> bool {
+        if sparse.is_solid_rect {
+            return self.can_blit_solid_rect(sparse.width, sparse.height, offset_x, offset_y);
+        }
+        let self_w = self.width;
+        let self_h = self.height;
+        if offset_x >= self_w || offset_y >= self_h {
+            return true;
+        }
+        let self_rs = self.row_stride as usize;
+        let data = self.data.as_slice();
+        let word_off = (offset_x >> 6) as usize;
+        let bit_off = offset_x & 63;
+
+        if offset_y.saturating_add(sparse.height) <= self_h
+            && offset_x.saturating_add(sparse.width) <= self_w
+        {
+            let base = (offset_y as usize) * self_rs + word_off;
+            if bit_off == 0 {
+                for &(y, sw, word) in &sparse.words {
+                    if (data[base + (y as usize) * self_rs + (sw as usize)] & word) != 0 {
+                        return false;
+                    }
+                }
+            } else {
+                let inv_off = 64 - bit_off;
+                for &(y, sw, word) in &sparse.words {
+                    let idx = base + (y as usize) * self_rs + (sw as usize);
+                    if (data[idx] & (word << bit_off)) != 0 {
+                        return false;
+                    }
+                    let hi = word >> inv_off;
+                    if hi != 0 && (data[idx + 1] & hi) != 0 {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        if bit_off == 0 {
+            for &(y, sw, word) in &sparse.words {
+                let this_y = y + offset_y;
+                if this_y >= self_h {
+                    continue;
+                }
+                let dst_w = word_off + (sw as usize);
+                if dst_w < self_rs && (data[(this_y as usize) * self_rs + dst_w] & word) != 0 {
+                    return false;
+                }
+            }
+        } else {
+            let inv_off = 64 - bit_off;
+            for &(y, sw, word) in &sparse.words {
+                let this_y = y + offset_y;
+                if this_y >= self_h {
+                    continue;
+                }
+                let row = (this_y as usize) * self_rs;
+                let dst_w = word_off + (sw as usize);
+                if dst_w < self_rs && (data[row + dst_w] & (word << bit_off)) != 0 {
+                    return false;
+                }
+                let hi = word >> inv_off;
+                let dst_w1 = dst_w + 1;
+                if hi != 0 && dst_w1 < self_rs && (data[row + dst_w1] & hi) != 0 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Exact port of `xatlas::internal::BitImage::canBlit` (`xatlas_st.cpp:1402`).
@@ -690,8 +1266,10 @@ pub fn pack_and_build_xatlas_meshes(
     let mut current_bucket = 0_u32;
     let mut chart_start_positions: Vec<(i32, i32)> = vec![(0, 0)];
     let mut bit_images: Vec<XaBitImage> = Vec::new();
+    let mut no_free_caches: Vec<XaNoFreeCache> = Vec::new();
     let mut atlas_images: Vec<XaAtlasImage> = Vec::new();
     let mut atlas_sizes: Vec<(i32, i32)> = vec![(0, 0)];
+    let use_rect_cache = max_resolution > 0 && max_resolution <= 4096;
 
     let mut chart_img = XaBitImage::default();
     let mut chart_img_bil = XaBitImage::default();
@@ -699,6 +1277,9 @@ pub fn pack_and_build_xatlas_meshes(
     let mut chart_img_rot = XaBitImage::default();
     let mut chart_img_bil_rot = XaBitImage::default();
     let mut chart_img_pad_rot = XaBitImage::default();
+    let mut chart_sparse = XaSparseBitImage::default();
+    let mut chart_sparse_rot = XaSparseBitImage::default();
+    let mut rect_scratch: Vec<u64> = Vec::new();
     let mut boundary_edge_grid = XaUniformGrid2::default();
     let mut rng = KissRng::new();
 
@@ -787,6 +1368,12 @@ pub fn pack_and_build_xatlas_meshes(
         } else {
             (&chart_img, &chart_img_rot)
         };
+        chart_sparse.load_bit_image(to_pack, use_rect_cache, &mut rect_scratch);
+        if options.rotate_charts {
+            chart_sparse_rot.load_bit_image(to_pack_rot, false, &mut rect_scratch);
+            chart_sparse_rot.solid_w = chart_sparse.solid_h;
+            chart_sparse_rot.solid_h = chart_sparse.solid_w;
+        }
 
         let mut current_atlas = 0_usize;
         let (mut best_x, mut best_y, mut best_cw, mut best_ch, mut best_r) =
@@ -794,6 +1381,9 @@ pub fn pack_and_build_xatlas_meshes(
         loop {
             if current_atlas + 1 > bit_images.len() {
                 bit_images.push(XaBitImage::new(resolution, resolution));
+                if use_rect_cache {
+                    no_free_caches.push(XaNoFreeCache::default());
+                }
                 if current_atlas >= atlas_sizes.len() {
                     atlas_sizes.push((0, 0));
                 }
@@ -804,12 +1394,19 @@ pub fn pack_and_build_xatlas_meshes(
                     chart_start_positions.push((0, 0));
                 }
             }
+            let cache_opt = if use_rect_cache {
+                Some(&mut no_free_caches[current_atlas])
+            } else {
+                None
+            };
             let found = find_chart_location(
                 &options,
                 chart_start_positions[current_atlas],
                 &bit_images[current_atlas],
-                to_pack,
-                to_pack_rot,
+                cache_opt,
+                &mut rect_scratch,
+                &chart_sparse,
+                &chart_sparse_rot,
                 atlas_sizes[current_atlas].0,
                 atlas_sizes[current_atlas].1,
                 max_resolution,
@@ -867,6 +1464,9 @@ pub fn pack_and_build_xatlas_meshes(
             best_x,
             best_y,
         );
+        if use_rect_cache {
+            no_free_caches[current_atlas].on_page_modified();
+        }
 
         if options.create_image {
             if best_r == 0 {
@@ -1146,13 +1746,32 @@ fn bilinear_expand(
     }
 }
 
+fn probe_and_cache_rect(
+    atlas_bi: &XaBitImage,
+    cache: &mut XaNoFreeCache,
+    rect_scratch: &mut Vec<u64>,
+    sw: u32,
+    sh: u32,
+) {
+    if cache.is_ruled_out(sw, sh) || cache.is_known_free(sw, sh) {
+        return;
+    }
+    if atlas_bi.has_free_rect(sw, sh, rect_scratch) {
+        cache.record_free(sw, sh);
+    } else {
+        cache.record_impossible(sw, sh);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_chart_location(
     options: &PackOptions,
     start_pos: (i32, i32),
     atlas_bi: &XaBitImage,
-    chart_bi: &XaBitImage,
-    chart_bi_rot: &XaBitImage,
+    mut no_free_cache: Option<&mut XaNoFreeCache>,
+    rect_scratch: &mut Vec<u64>,
+    chart_bi: &XaSparseBitImage,
+    chart_bi_rot: &XaSparseBitImage,
     w: i32,
     h: i32,
     max_resolution: u32,
@@ -1164,8 +1783,24 @@ fn find_chart_location(
     best_r: &mut i32,
 ) -> bool {
     const ATTEMPTS: i64 = 4096;
+    let sw0 = chart_bi.solid_w;
+    let sh0 = chart_bi.solid_h;
+    let cw0 = chart_bi.width as i32;
+    let ch0 = chart_bi.height as i32;
+    let max_res_i = max_resolution as i32;
+
     if options.brute_force || ATTEMPTS >= (i64::from(w) * i64::from(h)) {
-        find_chart_location_brute_force(
+        if let Some(ref cache) = no_free_cache {
+            if sw0 > 0
+                && sh0 > 0
+                && max_resolution > 0
+                && cache.is_ruled_out(sw0, sh0)
+                && (!options.rotate_charts || cache.is_ruled_out(sh0, sw0))
+            {
+                return false;
+            }
+        }
+        let found = find_chart_location_brute_force(
             options,
             start_pos,
             atlas_bi,
@@ -1179,13 +1814,59 @@ fn find_chart_location(
             best_w,
             best_h,
             best_r,
-        )
+        );
+        if !found {
+            if let Some(ref mut cache) = no_free_cache {
+                if sw0 > 0 && sh0 > 0 && max_resolution > 0 {
+                    probe_and_cache_rect(atlas_bi, cache, rect_scratch, sw0, sh0);
+                    if options.rotate_charts {
+                        probe_and_cache_rect(atlas_bi, cache, rect_scratch, sh0, sw0);
+                    }
+                }
+            }
+        }
+        found
     } else {
-        find_chart_location_random(
+        let mut x_range0 = 0_i32;
+        let mut y_range0 = 0_i32;
+        let mut x_range1 = 0_i32;
+        let mut y_range1 = 0_i32;
+        let mut allow_unrot = true;
+        let mut allow_rot = options.rotate_charts;
+        let can_use_cache = sw0 > 0 && sh0 > 0 && max_resolution > 0;
+        if can_use_cache {
+            x_range0 = (w + 1).min(max_res_i - cw0);
+            y_range0 = (h + 1).min(max_res_i - ch0);
+            x_range1 = (w + 1).min(max_res_i - ch0);
+            y_range1 = (h + 1).min(max_res_i - cw0);
+            if let Some(ref cache) = no_free_cache {
+                let unrot_impossible = x_range0 < 0 || y_range0 < 0 || cache.is_ruled_out(sw0, sh0);
+                let rot_impossible = !options.rotate_charts
+                    || x_range1 < 0
+                    || y_range1 < 0
+                    || cache.is_ruled_out(sh0, sw0);
+                allow_unrot = !unrot_impossible;
+                allow_rot = !rot_impossible;
+                if unrot_impossible && rot_impossible {
+                    if options.rotate_charts {
+                        if x_range0 > 0 && y_range0 > 0 && x_range1 > 0 && y_range1 > 0 {
+                            rng.skip_12288();
+                            return false;
+                        }
+                    } else if x_range0 > 0 && y_range0 > 0 {
+                        rng.skip_8192();
+                        return false;
+                    }
+                }
+            }
+        }
+        let found = find_chart_location_random(
             options,
             atlas_bi,
             chart_bi,
             chart_bi_rot,
+            allow_unrot,
+            allow_rot,
             w,
             h,
             ATTEMPTS as i32,
@@ -1196,7 +1877,18 @@ fn find_chart_location(
             best_w,
             best_h,
             best_r,
-        )
+        );
+        if !found && can_use_cache {
+            if let Some(ref mut cache) = no_free_cache {
+                if x_range0 >= 0 && y_range0 >= 0 {
+                    probe_and_cache_rect(atlas_bi, cache, rect_scratch, sw0, sh0);
+                }
+                if options.rotate_charts && x_range1 >= 0 && y_range1 >= 0 {
+                    probe_and_cache_rect(atlas_bi, cache, rect_scratch, sh0, sw0);
+                }
+            }
+        }
+        found
     }
 }
 
@@ -1205,8 +1897,8 @@ fn find_chart_location_brute_force(
     options: &PackOptions,
     start_pos: (i32, i32),
     atlas_bi: &XaBitImage,
-    chart_bi: &XaBitImage,
-    chart_bi_rot: &XaBitImage,
+    chart_bi: &XaSparseBitImage,
+    chart_bi_rot: &XaSparseBitImage,
     w: i32,
     h: i32,
     max_resolution: u32,
@@ -1252,7 +1944,7 @@ fn find_chart_location_brute_force(
                     x += step_size;
                     continue;
                 }
-                if !atlas_bi.can_blit(img, x as u32, y as u32) {
+                if !atlas_bi.can_blit_sparse(img, x as u32, y as u32) {
                     x += step_size;
                     continue;
                 }
@@ -1277,8 +1969,10 @@ fn find_chart_location_brute_force(
 fn find_chart_location_random(
     options: &PackOptions,
     atlas_bi: &XaBitImage,
-    chart_bi: &XaBitImage,
-    chart_bi_rot: &XaBitImage,
+    chart_bi: &XaSparseBitImage,
+    chart_bi_rot: &XaSparseBitImage,
+    allow_unrot: bool,
+    allow_rot: bool,
     w: i32,
     h: i32,
     attempts: i32,
@@ -1291,36 +1985,138 @@ fn find_chart_location_random(
     best_r: &mut i32,
 ) -> bool {
     const BLOCK_SIZE: i32 = 4;
+    let cw0 = chart_bi.width as i32;
+    let ch0 = chart_bi.height as i32;
+    let max_res_i = max_resolution as i32;
+    let rotate = options.rotate_charts;
+    let block_align = options.block_align;
+
+    let (x_range0, y_range0) = if max_resolution > 0 {
+        ((w + 1).min(max_res_i - cw0), (h + 1).min(max_res_i - ch0))
+    } else {
+        (w + 1, h + 1)
+    };
+    let (x_range1, y_range1) = if max_resolution > 0 {
+        ((w + 1).min(max_res_i - ch0), (h + 1).min(max_res_i - cw0))
+    } else {
+        (w + 1, h + 1)
+    };
+    let fx0 = FastModU64::new(x_range0.max(1) as u32 + 1);
+    let fy0 = FastModU64::new(y_range0.max(1) as u32 + 1);
+    let fx1 = FastModU64::new(x_range1.max(1) as u32 + 1);
+    let fy1 = FastModU64::new(y_range1.max(1) as u32 + 1);
+
+    let mut local_rng = *rng;
+    let solid_u64_both = chart_bi.is_solid_rect
+        && cw0 > 0
+        && ch0 > 0
+        && cw0 <= 64
+        && (!rotate || ch0 <= 64)
+        && max_resolution > 0
+        && !block_align
+        && x_range0 > 0
+        && y_range0 > 0
+        && (!rotate || (x_range1 > 0 && y_range1 > 0))
+        && (max_resolution <= atlas_bi.width)
+        && (max_resolution <= atlas_bi.height);
+
+    // Branchless hot path for solid rectangles <= 64px wide on fixed-resolution pages.
+    if solid_u64_both {
+        let mask0 = if cw0 == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << (cw0 as u32)) - 1
+        };
+        let mask1 = if ch0 == 64 {
+            u64::MAX
+        } else {
+            (1_u64 << (ch0 as u32)) - 1
+        };
+        let cw_arr = [cw0, ch0];
+        let ch_arr = [ch0, cw0];
+        let mask_arr = [mask0, mask1];
+        let fx_arr = [fx0, fx1];
+        let fy_arr = [fy0, fy1];
+        let allow_arr = [allow_unrot, allow_rot];
+        let wh_area = i64::from(w) * i64::from(h);
+        let mut result = false;
+        let mut best_metric = i64::MAX;
+
+        for _ in 0..attempts {
+            let r = if rotate {
+                (local_rng.next_u32() & 1) as usize
+            } else {
+                0_usize
+            };
+            let x = fx_arr[r].rem(local_rng.next_u32()) as i32;
+            let y = fy_arr[r].rem(local_rng.next_u32()) as i32;
+            if !allow_arr[r] {
+                continue;
+            }
+            let cw = cw_arr[r];
+            let ch = ch_arr[r];
+            let extent_x = i64::from(w.max(x + cw));
+            let extent_y = i64::from(h.max(y + ch));
+            let area = extent_x * extent_y;
+            let extents = extent_x.max(extent_y);
+            let metric = extents * extents + area;
+            if metric > best_metric {
+                continue;
+            }
+            if metric == best_metric && x.min(y) > (*best_x).min(*best_y) {
+                continue;
+            }
+            if atlas_bi.can_blit_solid_u64_inbounds(mask_arr[r], ch as u32, x as u32, y as u32) {
+                result = true;
+                best_metric = metric;
+                *best_x = x;
+                *best_y = y;
+                *best_w = cw;
+                *best_h = ch;
+                *best_r = if rotate { r as i32 } else { 0 };
+                if area == wh_area {
+                    break;
+                }
+            }
+        }
+        *rng = local_rng;
+        return result;
+    }
+
+    let wh_area = i64::from(w) * i64::from(h);
     let mut result = false;
     let mut best_metric = i64::MAX;
     for _ in 0..attempts {
-        let mut cw = chart_bi.width as i32;
-        let mut ch = chart_bi.height as i32;
-        let r = if options.rotate_charts {
-            rng.get_range(1) as i32
+        let r = if rotate {
+            (local_rng.next_u32() & 1) as i32
         } else {
             0
         };
-        if r == 1 {
-            core::mem::swap(&mut cw, &mut ch);
-        }
-        let mut x_range = w + 1;
-        let mut y_range = h + 1;
-        if max_resolution > 0 {
-            x_range = x_range.min((max_resolution as i32) - cw);
-            y_range = y_range.min((max_resolution as i32) - ch);
-        }
+        let (cw, ch, x_range, y_range, fx, fy) = if r == 1 {
+            (ch0, cw0, x_range1, y_range1, fx1, fy1)
+        } else {
+            (cw0, ch0, x_range0, y_range0, fx0, fy0)
+        };
         if x_range < 0 || y_range < 0 {
             continue;
         }
-        let mut x = rng.get_range(x_range as u32) as i32;
-        let mut y = rng.get_range(y_range as u32) as i32;
-        if options.block_align {
+        let mut x = if x_range == 0 {
+            0_i32
+        } else {
+            fx.rem(local_rng.next_u32()) as i32
+        };
+        let mut y = if y_range == 0 {
+            0_i32
+        } else {
+            fy.rem(local_rng.next_u32()) as i32
+        };
+        if (r == 0 && !allow_unrot) || (r == 1 && !allow_rot) {
+            continue;
+        }
+        if block_align {
             x = align_i32(x, BLOCK_SIZE);
             y = align_i32(y, BLOCK_SIZE);
-            if max_resolution > 0
-                && (x > (max_resolution as i32) - cw || y > (max_resolution as i32) - ch)
-            {
+            if max_resolution > 0 && (x > max_res_i - cw || y > max_res_i - ch) {
                 continue;
             }
         }
@@ -1336,19 +2132,20 @@ fn find_chart_location_random(
             continue;
         }
         let img = if r == 1 { chart_bi_rot } else { chart_bi };
-        if atlas_bi.can_blit(img, x as u32, y as u32) {
+        if atlas_bi.can_blit_sparse(img, x as u32, y as u32) {
             result = true;
             best_metric = metric;
             *best_x = x;
             *best_y = y;
             *best_w = cw;
             *best_h = ch;
-            *best_r = if options.rotate_charts { r } else { 0 };
-            if area == i64::from(w) * i64::from(h) {
+            *best_r = if rotate { r } else { 0 };
+            if area == wh_area {
                 break;
             }
         }
     }
+    *rng = local_rng;
     result
 }
 
@@ -1511,4 +2308,111 @@ fn build_output_meshes(computed: &mut [XaComputedMesh], pack_charts: &[PackChart
     }
 
     out_meshes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_mod_u64_matches_exact_remainder() {
+        for d in [2_u32, 3, 5, 17, 63, 64, 65, 513, 514, 2048, 65535, u32::MAX] {
+            let fm = FastModU64::new(d);
+            for v in [
+                0_u32,
+                1,
+                d - 1,
+                d,
+                d.saturating_add(1),
+                u32::MAX / 2,
+                u32::MAX,
+            ] {
+                assert_eq!(fm.rem(v), v % d, "v={v}, d={d}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_and_solid_can_blit_match_reference_can_blit() {
+        let mut rng = KissRng::new();
+        let mut atlas = XaBitImage::new(131, 97);
+        for _ in 0..350 {
+            let x = rng.get_range(130);
+            let y = rng.get_range(96);
+            atlas.set(x, y);
+        }
+        let mut scratch = Vec::new();
+        let mut sparse = XaSparseBitImage::default();
+
+        // Test both solid rectangles (<= 64 and > 64) and irregular shapes
+        for (cw, ch, solid) in [
+            (13, 19, true),
+            (64, 7, true),
+            (75, 9, true),
+            (23, 17, false),
+        ] {
+            let mut chart = XaBitImage::new(cw, ch);
+            for y in 0..ch {
+                for x in 0..cw {
+                    if solid || ((x + y) % 3 != 0 && x >= 1 && y >= 1) {
+                        chart.set(x, y);
+                    }
+                }
+            }
+            sparse.load_bit_image(&chart, true, &mut scratch);
+            assert_eq!(sparse.is_solid_rect, solid);
+            let probes = if cfg!(miri) { 40 } else { 400 };
+            for _ in 0..probes {
+                let ox = rng.get_range(135);
+                let oy = rng.get_range(100);
+                let expected = atlas.can_blit(&chart, ox, oy);
+                assert_eq!(atlas.can_blit_sparse(&sparse, ox, oy), expected);
+                if solid && cw <= 64 && ox + cw <= atlas.width && oy + ch <= atlas.height {
+                    let mask = if cw == 64 {
+                        u64::MAX
+                    } else {
+                        (1_u64 << cw) - 1
+                    };
+                    assert_eq!(
+                        atlas.can_blit_solid_u64_inbounds(mask, ch, ox, oy),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn has_free_rect_matches_exhaustive_can_blit() {
+        let mut rng = KissRng::new();
+        let mut atlas = XaBitImage::new(71, 45);
+        for _ in 0..220 {
+            let x = rng.get_range(70);
+            let y = rng.get_range(44);
+            atlas.set(x, y);
+        }
+        let mut scratch = Vec::new();
+        for (rw, rh) in [(4_u32, 4), (7, 5), (12, 9), (19, 13), (71, 45)] {
+            let mut rect = XaBitImage::new(rw, rh);
+            for y in 0..rh {
+                for x in 0..rw {
+                    rect.set(x, y);
+                }
+            }
+            let mut exhaustive = false;
+            'outer: for oy in 0..=(atlas.height - rh) {
+                for ox in 0..=(atlas.width - rw) {
+                    if atlas.can_blit(&rect, ox, oy) {
+                        exhaustive = true;
+                        break 'outer;
+                    }
+                }
+            }
+            assert_eq!(
+                atlas.has_free_rect(rw, rh, &mut scratch),
+                exhaustive,
+                "mismatch for {rw}x{rh}"
+            );
+        }
+    }
 }
