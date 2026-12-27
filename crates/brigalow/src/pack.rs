@@ -64,6 +64,131 @@ impl KissRng {
         }
         self.next_u32() % (range + 1)
     }
+
+    /// Advances state by exact `n` calls to [`Self::next_u32`] using precomputed linear constants.
+    #[inline]
+    fn skip_with_constants(
+        &mut self,
+        n: u32,
+        lcg_a: u32,
+        lcg_b: u32,
+        xorshift_cols: &[u32; 32],
+        mwc_mult: u64,
+    ) {
+        const MWC_MOD: u128 = 698_769_069_u128 * (1_u128 << 32) - 1;
+        let s = u128::from(self.z) + (u128::from(self.c) << 32);
+        if s == 0 || s >= MWC_MOD {
+            for _ in 0..n {
+                let _ = self.next_u32();
+            }
+            return;
+        }
+        self.x = lcg_a.wrapping_mul(self.x).wrapping_add(lcg_b);
+        let mut y_out = 0_u32;
+        let mut y_in = self.y;
+        while y_in != 0 {
+            let bit = y_in.trailing_zeros() as usize;
+            y_out ^= xorshift_cols[bit];
+            y_in &= y_in - 1;
+        }
+        self.y = y_out;
+        let sn = (s * u128::from(mwc_mult)) % MWC_MOD;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.z = sn as u32;
+            self.c = (sn >> 32) as u32;
+        }
+    }
+
+    /// Exact O(1) jump equivalent to 8,192 calls to [`Self::next_u32`].
+    pub(crate) fn skip_8192(&mut self) {
+        const XORSHIFT_8192: [u32; 32] = [
+            0xd5d5_e09d,
+            0xfa52_93a5,
+            0x0b78_4c30,
+            0x8dde_7ba2,
+            0x73eb_fb94,
+            0x30b5_153e,
+            0xb90c_e7c4,
+            0xc2c2_851d,
+            0xe760_2b6f,
+            0x9f7a_9d18,
+            0x9062_0861,
+            0x6c66_6384,
+            0x295b_e16b,
+            0xcc7e_e3be,
+            0x727b_8496,
+            0xf621_8816,
+            0xdffc_d50a,
+            0x5a41_5810,
+            0x7816_eda3,
+            0x9dcf_6181,
+            0x62ac_a594,
+            0xa2ab_c1d0,
+            0xcc06_0de7,
+            0x4bde_9e4a,
+            0x1a65_fe12,
+            0x3dc7_78a2,
+            0xc69e_98c4,
+            0xd636_9cc2,
+            0x0451_c06b,
+            0xe0a6_ee85,
+            0x9e60_d8d8,
+            0x8edb_d3ad,
+        ];
+        self.skip_with_constants(
+            8192,
+            0xf3d0_8001,
+            0xa0b0_6000,
+            &XORSHIFT_8192,
+            0x05cb_8939_fa96_5304,
+        );
+    }
+
+    /// Exact O(1) jump equivalent to 12,288 calls to [`Self::next_u32`].
+    pub(crate) fn skip_12288(&mut self) {
+        const XORSHIFT_12288: [u32; 32] = [
+            0xf9f0_c520,
+            0xbe6a_e7c7,
+            0x3629_d078,
+            0xb596_d842,
+            0x05a9_3416,
+            0x214c_1830,
+            0xdc74_ecd9,
+            0x5930_38f0,
+            0x8126_010b,
+            0x74d2_5b20,
+            0x091d_a62d,
+            0x4aef_e816,
+            0xf6eb_e230,
+            0x6d49_8f3e,
+            0x187b_3d19,
+            0x6f8c_94e6,
+            0xdbbd_828c,
+            0x5299_06b4,
+            0x7e37_56e4,
+            0xcab9_9149,
+            0x8869_6765,
+            0x5246_1568,
+            0xbd09_e171,
+            0xdf7b_8852,
+            0x4f29_14e0,
+            0x88ee_8feb,
+            0xaebd_84e3,
+            0x308f_e2ce,
+            0x29a2_feb7,
+            0x3be3_ab5a,
+            0x1fea_aefc,
+            0x1808_7749,
+        ];
+        self.skip_with_constants(
+            12288,
+            0x85b8_c001,
+            0xc308_9000,
+            &XORSHIFT_12288,
+            0x1644_1876_f262_8aad,
+        );
+    }
 }
 
 /// Aligns a coordinate upward to a 4-texel `BCn` block boundary (`(pos + 3) & !3`).
@@ -1000,5 +1125,27 @@ mod scanline_raster_parity_tests {
             );
             assert!(ok);
         }
+    }
+
+    #[test]
+    fn kiss_rng_skip_8192_and_12288_match_stepwise_iteration() {
+        let mut r_ref = KissRng::new();
+        // Advance to an arbitrary mid-stream state first
+        let warmup = if cfg!(miri) { 17 } else { 1337 };
+        for _ in 0..warmup {
+            let _ = r_ref.next_u32();
+        }
+        let mut r_skip = r_ref;
+        r_skip.skip_8192();
+        for _ in 0..8192 {
+            let _ = r_ref.next_u32();
+        }
+        assert_eq!(r_skip, r_ref);
+
+        r_skip.skip_12288();
+        for _ in 0..12288 {
+            let _ = r_ref.next_u32();
+        }
+        assert_eq!(r_skip, r_ref);
     }
 }
