@@ -256,7 +256,7 @@ fn main() {
             f'[lib]\ncrate-type = ["rlib", "cdylib"]\n'
             f'[dependencies]\n'
             f'brigalow = {{ path = "{brigalow_path.as_posix()}", features = ["std"] }}\n'
-            f'bytemuck = "1.14"\n'
+            f'bytemuck = "1.25"\n'
         )
         (tmp / "src").mkdir()
         (tmp / "src/lib.rs").write_text(probe_lib)
@@ -338,6 +338,7 @@ def main() -> int:
     ap.add_argument("--skip-bit-parity", action="store_true")
     ap.add_argument("--extra-ffi", action="append", default=[])
     ap.add_argument("--only-extra-ffi", action="store_true")
+    ap.add_argument("--only-bit-parity", action="store_true")
     ap.add_argument("--strict-ci", action="store_true")
     args = ap.parse_args()
 
@@ -345,6 +346,9 @@ def main() -> int:
     tdir = args.target_dir if args.target_dir is not None else pathlib.Path(os.environ.get("CARGO_TARGET_DIR", str(ws_root / "target")))
     prefixes = ("xatlas", "bg_")
     errs = 0
+
+    if args.only_bit_parity:
+        return 0 if check_cross_arch_bit_parity(ws_root, args.strict_ci) == 0 else 1
 
     if args.extra_ffi:
         objdump_cmd = find_objdump(None)

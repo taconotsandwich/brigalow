@@ -10,14 +10,14 @@
 
 ```toml
 [dependencies]
-brigalow = "0.1"
+brigalow = "0.2"
 ```
 
 Optional parallel chart packing (`rayon`) or `serde`:
 
 ```toml
 [dependencies]
-brigalow = { version = "0.1", features = ["parallel", "serde"] }
+brigalow = { version = "0.2", features = ["parallel", "serde"] }
 ```
 
 ## Quick Start
