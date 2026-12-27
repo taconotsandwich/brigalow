@@ -35,7 +35,7 @@ jobs:
           cargo check --locked -p brigalow --no-default-features --target wasm32-unknown-unknown
           cargo check --locked -p brigalow --no-default-features --features alloc --target wasm32-unknown-unknown
           cargo test --locked --workspace --all-features
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc cargo test --release --locked --workspace --exclude brigalow-wasm --target aarch64-unknown-linux-gnu
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc BRIGALOW_QEMU=1 cargo test --release --locked --workspace --exclude brigalow-wasm --target aarch64-unknown-linux-gnu
           ./c_xatlas_tests/run_c_tests.sh
       - name: WASM SIMD128 <-> WASI C++ xatlas Differential & Stress Suite
         run: |
