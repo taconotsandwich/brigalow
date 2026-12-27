@@ -4,40 +4,41 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use glam::{Vec2, Vec3};
+#[cfg(any(kani, test))]
 use hashbrown::HashMap;
+#[cfg(any(kani, test))]
 use rustc_hash::FxBuildHasher;
+#[cfg(any(kani, test))]
 use smallvec::SmallVec;
 
 use crate::types::{AddMeshError, IndexFormat, MeshDecl, UvMeshDecl};
 
 /// Sentinel half-edge / face index representing an open boundary (`u32::MAX`).
+#[cfg(any(kani, test))]
 pub const INVALID_INDEX: u32 = u32::MAX;
 
 #[derive(Clone, Debug)]
 pub(crate) struct InternalMesh {
-    pub input_vertex_count: u32,
     pub is_uv_mesh: bool,
+    pub epsilon: f32,
+    pub has_materials: bool,
     pub positions: Vec<Vec3>,
     pub normals: Option<Vec<Vec3>>,
     pub input_uvs: Option<Vec<Vec2>>,
     /// Triangulated original input vertex indices (`3 * num_tris`).
     pub tri_orig_verts: Vec<[u32; 3]>,
     /// Welded position canonical vertex indices (`3 * num_tris`).
+    #[cfg(any(kani, test))]
     pub tri_weld_verts: Vec<[u32; 3]>,
-    pub tri_normals: Vec<Vec3>,
-    pub tri_areas: Vec<f32>,
     pub tri_ignored: Vec<bool>,
+    pub tri_ignored_raw: Vec<bool>,
     pub tri_material: Vec<u32>,
     /// Opposite half-edge index for each `he = 3 * tri + local_edge` (`INVALID_INDEX` if boundary/seam).
+    #[cfg(any(kani, test))]
     pub halfedge_twin: Vec<u32>,
 }
 
 impl InternalMesh {
-    #[inline]
-    pub const fn num_tris(&self) -> usize {
-        self.tri_orig_verts.len()
-    }
-
     #[cfg(any(kani, test))]
     #[inline]
     pub const fn halfedge_next(he: u32) -> u32 {
@@ -79,7 +80,7 @@ impl InternalMesh {
             if decl.index_count != 0 {
                 return Err(AddMeshError::InvalidIndexCount);
             }
-            return Ok(Self::empty(0, false));
+            return Ok(Self::empty(false));
         }
 
         let pos_stride = if decl.vertex_position_stride == 0 {
@@ -276,61 +277,63 @@ impl InternalMesh {
         }
 
         // Deterministic spatial vertex welding with NaN/Inf-sanitized epsilon
-        let safe_eps = if decl.epsilon.is_finite() && decl.epsilon > 0.0 {
-            decl.epsilon.max(1.0e-9)
+        let xa_eps = if decl.epsilon.is_finite() && decl.epsilon >= 0.0 {
+            decl.epsilon
         } else {
-            1.0e-9
+            crate::types::DEFAULT_WELD_EPSILON
         };
-        let weld_map = weld_positions(&positions, safe_eps);
-        let num_tris = tri_orig_verts.len();
-        let mut tri_weld_verts = Vec::with_capacity(num_tris);
-        let mut tri_normals = Vec::with_capacity(num_tris);
-        let mut tri_areas = Vec::with_capacity(num_tris);
+        let tri_ignored_raw = tri_ignored.clone();
 
-        for t in 0..num_tris {
-            let [a, b, c] = tri_orig_verts[t];
-            let wa = weld_map[a as usize];
-            let wb = weld_map[b as usize];
-            let wc = weld_map[c as usize];
-            tri_weld_verts.push([wa, wb, wc]);
-
-            let pa = positions[a as usize];
-            let pb = positions[b as usize];
-            let pc = positions[c as usize];
-            let cross = (pb - pa).cross(pc - pa);
-            let len = cross.length();
-            let area = 0.5 * len;
-            if len <= 1.0e-12 || wa == wb || wb == wc || wc == wa {
-                tri_ignored[t] = true;
-                tri_normals.push(Vec3::Z);
-                tri_areas.push(0.0);
+        #[cfg(any(kani, test))]
+        let (tri_weld_verts, halfedge_twin) = {
+            let safe_eps = if decl.epsilon.is_finite() && decl.epsilon > 0.0 {
+                decl.epsilon.max(1.0e-9)
             } else {
-                tri_normals.push(cross / len);
-                tri_areas.push(area);
-            }
-        }
+                1.0e-9
+            };
+            let weld_map = weld_positions(&positions, safe_eps);
+            let num_tris = tri_orig_verts.len();
+            let mut tri_weld_verts = Vec::with_capacity(num_tris);
+            for t in 0..num_tris {
+                let [a, b, c] = tri_orig_verts[t];
+                let wa = weld_map[a as usize];
+                let wb = weld_map[b as usize];
+                let wc = weld_map[c as usize];
+                tri_weld_verts.push([wa, wb, wc]);
 
-        let halfedge_twin = build_halfedge_twins(
-            &tri_orig_verts,
-            &tri_weld_verts,
-            &tri_ignored,
-            &tri_material,
-            normals.as_deref(),
-            None,
-        );
+                let pa = positions[a as usize];
+                let pb = positions[b as usize];
+                let pc = positions[c as usize];
+                let len = (pb - pa).cross(pc - pa).length();
+                if len <= 1.0e-12 || wa == wb || wb == wc || wc == wa {
+                    tri_ignored[t] = true;
+                }
+            }
+            let halfedge_twin = build_halfedge_twins(
+                &tri_orig_verts,
+                &tri_weld_verts,
+                &tri_ignored,
+                &tri_material,
+                normals.as_deref(),
+                None,
+            );
+            (tri_weld_verts, halfedge_twin)
+        };
 
         Ok(Self {
-            input_vertex_count: decl.vertex_count,
             is_uv_mesh: false,
+            epsilon: xa_eps,
+            has_materials: decl.face_material_data.is_some(),
             positions,
             normals,
             input_uvs,
             tri_orig_verts,
+            #[cfg(any(kani, test))]
             tri_weld_verts,
-            tri_normals,
-            tri_areas,
             tri_ignored,
+            tri_ignored_raw,
             tri_material,
+            #[cfg(any(kani, test))]
             halfedge_twin,
         })
     }
@@ -345,7 +348,7 @@ impl InternalMesh {
             if decl.index_count != 0 {
                 return Err(AddMeshError::InvalidIndexCount);
             }
-            return Ok(Self::empty(0, true));
+            return Ok(Self::empty(true));
         }
         let stride = if decl.vertex_stride == 0 {
             8_usize
@@ -423,79 +426,54 @@ impl InternalMesh {
             }
         }
 
-        let weld_uv = weld_uv_positions(&uvs, 1.0e-6);
-        let mut tri_weld_verts = Vec::with_capacity(num_tris);
-        for &[a, b, c] in &tri_orig_verts {
-            tri_weld_verts.push([
-                weld_uv[a as usize],
-                weld_uv[b as usize],
-                weld_uv[c as usize],
-            ]);
-        }
-        drop(weld_uv);
+        #[cfg(any(kani, test))]
+        let tri_weld_verts = {
+            let weld_uv = weld_uv_positions(&uvs, 1.0e-6);
+            let mut out = Vec::with_capacity(num_tris);
+            for &[a, b, c] in &tri_orig_verts {
+                out.push([
+                    weld_uv[a as usize],
+                    weld_uv[b as usize],
+                    weld_uv[c as usize],
+                ]);
+            }
+            out
+        };
 
+        let tri_ignored_raw = tri_ignored.clone();
         Ok(Self {
-            input_vertex_count: decl.vertex_count,
             is_uv_mesh: true,
+            epsilon: crate::types::DEFAULT_WELD_EPSILON,
+            has_materials: decl.face_material_data.is_some(),
             positions: Vec::new(),
             normals: None,
             input_uvs: Some(uvs),
             tri_orig_verts,
+            #[cfg(any(kani, test))]
             tri_weld_verts,
-            tri_normals: Vec::new(),
-            tri_areas: Vec::new(),
             tri_ignored,
+            tri_ignored_raw,
             tri_material,
+            #[cfg(any(kani, test))]
             halfedge_twin: Vec::new(),
         })
     }
 
-    pub fn rebuild_adjacencies(&mut self, use_input_uvs: bool, fix_winding: bool) {
-        if !self.is_uv_mesh && !use_input_uvs && !fix_winding && !self.halfedge_twin.is_empty() {
-            return;
-        }
-        self.halfedge_twin = Vec::new();
-        if fix_winding && !self.is_uv_mesh {
-            fix_connected_winding(
-                &mut self.tri_orig_verts,
-                &mut self.tri_weld_verts,
-                &mut self.tri_normals,
-                &self.tri_ignored,
-            );
-        }
-        let uv_ref = if use_input_uvs || self.is_uv_mesh {
-            self.input_uvs.as_deref()
-        } else {
-            None
-        };
-        self.halfedge_twin = build_halfedge_twins(
-            &self.tri_orig_verts,
-            &self.tri_weld_verts,
-            &self.tri_ignored,
-            &self.tri_material,
-            self.normals.as_deref(),
-            uv_ref,
-        );
-    }
-
-    #[inline]
-    pub fn release_transient_topology(&mut self) {
-        self.halfedge_twin = Vec::new();
-    }
-
-    fn empty(input_vertex_count: u32, is_uv_mesh: bool) -> Self {
+    fn empty(is_uv_mesh: bool) -> Self {
         Self {
-            input_vertex_count,
             is_uv_mesh,
+            epsilon: crate::types::DEFAULT_WELD_EPSILON,
+            has_materials: false,
             positions: Vec::new(),
             normals: None,
             input_uvs: None,
             tri_orig_verts: Vec::new(),
+            #[cfg(any(kani, test))]
             tri_weld_verts: Vec::new(),
-            tri_normals: Vec::new(),
-            tri_areas: Vec::new(),
             tri_ignored: Vec::new(),
+            tri_ignored_raw: Vec::new(),
             tri_material: Vec::new(),
+            #[cfg(any(kani, test))]
             halfedge_twin: Vec::new(),
         }
     }
@@ -568,6 +546,7 @@ fn resolve_index(
 }
 
 /// Deterministic 2D UV spatial vertex welding using integer 2D grid buckets with `FxBuildHasher`.
+#[cfg(any(kani, test))]
 pub(crate) fn weld_uv_positions(uvs: &[Vec2], epsilon: f32) -> Vec<u32> {
     const MAX_GRID_COORD: f64 = 4.0e18;
     let n = uvs.len();
@@ -631,6 +610,7 @@ pub(crate) fn weld_uv_positions(uvs: &[Vec2], epsilon: f32) -> Vec<u32> {
     canonical
 }
 
+#[cfg(any(kani, test))]
 fn weld_positions_small(positions: &[Vec3], eps_sq: f64) -> Vec<u32> {
     let n = positions.len();
     let mut canonical = vec![0_u32; n];
@@ -670,6 +650,7 @@ fn weld_positions_small(positions: &[Vec3], eps_sq: f64) -> Vec<u32> {
     canonical
 }
 
+#[cfg(any(kani, test))]
 pub(crate) fn weld_positions(positions: &[Vec3], epsilon: f32) -> Vec<u32> {
     const MAX_GRID_COORD: f64 = 4.0e18;
     let n = positions.len();
@@ -745,6 +726,7 @@ pub(crate) fn weld_positions(positions: &[Vec3], epsilon: f32) -> Vec<u32> {
     canonical
 }
 
+#[cfg(any(kani, test))]
 fn build_halfedge_twins(
     tri_orig: &[[u32; 3]],
     tri_weld: &[[u32; 3]],
@@ -828,59 +810,4 @@ fn build_halfedge_twins(
         }
     }
     twins
-}
-
-fn fix_connected_winding(
-    tri_orig: &mut [[u32; 3]],
-    tri_weld: &mut [[u32; 3]],
-    tri_normals: &mut [Vec3],
-    tri_ignored: &[bool],
-) {
-    type UndirectedEdgeMap = HashMap<(u32, u32), SmallVec<[(usize, u32, u32); 2]>, FxBuildHasher>;
-    let n = tri_weld.len();
-    let mut undirected: UndirectedEdgeMap = HashMap::with_capacity_and_hasher(n * 3, FxBuildHasher);
-    for (t, &wv) in tri_weld.iter().enumerate() {
-        if tri_ignored[t] {
-            continue;
-        }
-        for e in 0..3 {
-            let u = wv[e];
-            let v = wv[(e + 1) % 3];
-            let key = if u < v { (u, v) } else { (v, u) };
-            undirected.entry(key).or_default().push((t, u, v));
-        }
-    }
-    let mut visited = vec![false; n];
-    let mut queue = Vec::new();
-    for start in 0..n {
-        if visited[start] || tri_ignored[start] {
-            continue;
-        }
-        visited[start] = true;
-        queue.push(start);
-        while let Some(cur) = queue.pop() {
-            let wv = tri_weld[cur];
-            for e in 0..3 {
-                let u = wv[e];
-                let v = wv[(e + 1) % 3];
-                let key = if u < v { (u, v) } else { (v, u) };
-                if let Some(entries) = undirected.get(&key) {
-                    if entries.len() == 2 {
-                        for &(nb_t, nb_u, nb_v) in entries {
-                            if nb_t != cur && !visited[nb_t] {
-                                visited[nb_t] = true;
-                                // Consistent winding requires opposite edge direction `(nb_u == v && nb_v == u)`
-                                if nb_u == u && nb_v == v {
-                                    tri_orig[nb_t].swap(1, 2);
-                                    tri_weld[nb_t].swap(1, 2);
-                                    tri_normals[nb_t] = -tri_normals[nb_t];
-                                }
-                                queue.push(nb_t);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }

@@ -521,8 +521,9 @@ pub fn proof_post_lscm_guard_completeness(flip_second: bool) {
 
     #[cfg(kani)]
     let im = InternalMesh {
-        input_vertex_count: 4,
         is_uv_mesh: false,
+        epsilon: crate::types::DEFAULT_WELD_EPSILON,
+        has_materials: false,
         positions: vec![
             glam::Vec3::new(0.0, 0.0, 0.0),
             glam::Vec3::new(1.0, 0.0, 0.0),
@@ -533,9 +534,8 @@ pub fn proof_post_lscm_guard_completeness(flip_second: bool) {
         input_uvs: None,
         tri_orig_verts: vec![[0, 1, 2], [0, 2, 3]],
         tri_weld_verts: vec![[0, 1, 2], [0, 2, 3]],
-        tri_normals: vec![glam::Vec3::Z, glam::Vec3::Z],
-        tri_areas: vec![0.5, 0.5],
         tri_ignored: vec![false, false],
+        tri_ignored_raw: vec![false, false],
         tri_material: vec![0, 0],
         halfedge_twin: vec![
             INVALID_INDEX,
