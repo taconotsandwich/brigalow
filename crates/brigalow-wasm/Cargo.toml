@@ -1,0 +1,21 @@
+[package]
+name = "brigalow-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "WebAssembly SIMD128 bindings for brigalow 3D mesh parameterization and UV atlas packing."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+stress-bench = []
+
+[dependencies]
+brigalow = { path = "../brigalow", default-features = false, features = ["alloc"] }
+bytemuck = { workspace = true }
+wasm-bindgen = "0.2"

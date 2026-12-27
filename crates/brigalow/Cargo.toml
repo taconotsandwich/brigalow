@@ -1,0 +1,38 @@
+[package]
+name = "brigalow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/brigalow"
+readme = "README.md"
+description = "Safe, no_std + alloc mesh parameterization (LSCM) and UV atlas packing crate with jpcy/xatlas parity"
+keywords = ["uv", "xatlas", "mesh", "parameterization", "gamedev"]
+categories = ["algorithms", "game-development", "graphics", "mathematics", "no-std"]
+
+[features]
+default = ["alloc"]
+std = ["alloc", "glam/std", "bytemuck/extern_crate_std"]
+alloc = ["bytemuck/extern_crate_alloc"]
+parallel = ["std", "dep:rayon"]
+serde = ["dep:serde", "glam/serde"]
+
+[dependencies]
+bytemuck = { workspace = true }
+glam = { workspace = true }
+hashbrown = { workspace = true }
+libm = { workspace = true }
+rayon = { version = "1.10", optional = true }
+rustc-hash = { workspace = true }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }
+smallvec = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.6"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[package.metadata.docs.rs]
+all-features = true

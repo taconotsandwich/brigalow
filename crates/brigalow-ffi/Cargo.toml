@@ -1,0 +1,21 @@
+[package]
+name = "brigalow-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Drop-in C99 xatlas_c.h ABI bindings (libbrigalow_ffi.a / .so) for brigalow."
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["std"]
+std = ["alloc", "brigalow/std"]
+alloc = ["brigalow/alloc"]
+
+[dependencies]
+brigalow = { path = "../brigalow", default-features = false }
+bytemuck = { workspace = true }

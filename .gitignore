@@ -1,0 +1,7 @@
+/target
+/ts/node_modules
+/ts/dist
+/ts/pkg
+*.proptest-regressions
+.DS_Store
+*.core
