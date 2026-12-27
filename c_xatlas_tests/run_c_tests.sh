@@ -66,7 +66,7 @@ run_single_target() {
     local up_inc
     up_inc="$(dirname "${XATLAS_UPSTREAM_ST_CPP}")"
     echo "=== [${label}] Upstream C++ jpcy/xatlas Differential Parity ==="
-    ${cxx_cmd} -std=c++11 -O2 -DXA_MULTITHREADED=0 -DXATLAS_C_API=0 -DNDEBUG ${cxxflags} \
+    ${cxx_cmd} -std=c++11 -O2 -ffp-contract=off -DXA_MULTITHREADED=0 -DXATLAS_C_API=0 -DNDEBUG ${cxxflags} \
       -I"${up_inc}" "${SCRIPT_DIR}/test_upstream_xatlas_parity.cpp" "${XATLAS_UPSTREAM_ST_CPP}" "${lib_path}" \
       ${llibs} -o "${TMP_BIN}/diff_${label}"
     if [[ "${COMPILE_ONLY:-0}" != "1" ]]; then

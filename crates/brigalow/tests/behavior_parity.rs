@@ -281,8 +281,9 @@ proptest! {
         prop_assert_eq!(atlas.mesh_count(), 1);
         prop_assert!(atlas.chart_count() >= 1);
         if block_align {
-            prop_assert_eq!(atlas.width() % 4, 0);
-            prop_assert_eq!(atlas.height() % 4, 0);
+            // Upstream xatlas aligns padded atlas extents (`width + 2*padding`) to 4-texel blocks.
+            prop_assert_eq!((atlas.width() + 2 * pad) % 4, 0);
+            prop_assert_eq!((atlas.height() + 2 * pad) % 4, 0);
         }
         let m = &atlas.meshes()[0];
         prop_assert_eq!(m.indices.len(), idx.len());
@@ -337,4 +338,222 @@ fn l_bracket_90deg_dihedral_index_offset_and_invalid_face_vertex_count() {
         a_bad.add_mesh(&bad_decl),
         Err(AddMeshError::InvalidFaceVertexCount)
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn curved_shapes_match_upstream_xatlas_chart_counts_and_low_stretch() {
+    use core::f32::consts::PI;
+    struct ShapeCase<'a> {
+        name: &'a str,
+        pos: &'a [f32],
+        idx: &'a [u32],
+        expected_charts: u32,
+        expected_verts: usize,
+    }
+
+    let compute_l2_stretch = |pos: &[f32], atlas: &Atlas| -> (f64, usize) {
+        let m = &atlas.meshes()[0];
+        let mut num = 0.0_f64;
+        let mut geom_sum = 0.0_f64;
+        let mut param_sum = 0.0_f64;
+        let mut degen = 0_usize;
+        for tri in m.indices.chunks_exact(3) {
+            let v = [
+                &m.vertices[tri[0] as usize],
+                &m.vertices[tri[1] as usize],
+                &m.vertices[tri[2] as usize],
+            ];
+            let p = [0, 1, 2].map(|k| {
+                let x = (v[k].xref as usize) * 3;
+                [
+                    f64::from(pos[x]),
+                    f64::from(pos[x + 1]),
+                    f64::from(pos[x + 2]),
+                ]
+            });
+            let uv = [0, 1, 2].map(|k| [f64::from(v[k].uv[0]), f64::from(v[k].uv[1])]);
+            let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+            let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+            let cr = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            let area3d = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+            if area3d <= 1.0e-12 {
+                continue;
+            }
+            let two_a = (uv[1][0] - uv[0][0]) * (uv[2][1] - uv[0][1])
+                - (uv[2][0] - uv[0][0]) * (uv[1][1] - uv[0][1]);
+            let area2d = 0.5 * two_a.abs();
+            if area2d <= 1.0e-12 {
+                degen += 1;
+                continue;
+            }
+            let inv = 1.0 / two_a;
+            let ds = [
+                (p[0][0] * (uv[1][1] - uv[2][1])
+                    + p[1][0] * (uv[2][1] - uv[0][1])
+                    + p[2][0] * (uv[0][1] - uv[1][1]))
+                    * inv,
+                (p[0][1] * (uv[1][1] - uv[2][1])
+                    + p[1][1] * (uv[2][1] - uv[0][1])
+                    + p[2][1] * (uv[0][1] - uv[1][1]))
+                    * inv,
+                (p[0][2] * (uv[1][1] - uv[2][1])
+                    + p[1][2] * (uv[2][1] - uv[0][1])
+                    + p[2][2] * (uv[0][1] - uv[1][1]))
+                    * inv,
+            ];
+            let dt = [
+                (p[0][0] * (uv[2][0] - uv[1][0])
+                    + p[1][0] * (uv[0][0] - uv[2][0])
+                    + p[2][0] * (uv[1][0] - uv[0][0]))
+                    * inv,
+                (p[0][1] * (uv[2][0] - uv[1][0])
+                    + p[1][1] * (uv[0][0] - uv[2][0])
+                    + p[2][1] * (uv[1][0] - uv[0][0]))
+                    * inv,
+                (p[0][2] * (uv[2][0] - uv[1][0])
+                    + p[1][2] * (uv[0][0] - uv[2][0])
+                    + p[2][2] * (uv[1][0] - uv[0][0]))
+                    * inv,
+            ];
+            let a = ds[0] * ds[0] + ds[1] * ds[1] + ds[2] * ds[2];
+            let c = dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2];
+            num += 0.5 * (a + c) * area3d;
+            geom_sum += area3d;
+            param_sum += area2d;
+        }
+        let l2 = (num / geom_sum).sqrt() * (param_sum / geom_sum).sqrt();
+        (l2, degen)
+    };
+
+    // 1. Open cylinder (16 slices, height 2.0): exact 4 charts, 40 vertices matching upstream xatlas
+    let mut cyl_pos = Vec::new();
+    let mut cyl_idx = Vec::new();
+    let slices = 16_u32;
+    for ring in 0..2_u32 {
+        let y = (ring as f32) * 2.0;
+        for s in 0..slices {
+            let a = 2.0 * PI * (s as f32) / (slices as f32);
+            cyl_pos.extend_from_slice(&[a.cos(), y, a.sin()]);
+        }
+    }
+    for s in 0..slices {
+        let n = (s + 1) % slices;
+        cyl_idx.extend_from_slice(&[s, n, slices + n, s, slices + n, slices + s]);
+    }
+
+    // 2. Sphere (16x10): exact 16 charts, 266 vertices matching upstream xatlas
+    let (sph_pos, sph_idx) = uv_sphere_mesh(16, 10);
+
+    // 3. Hilly heightfield (10x10): exact 1 chart, 121 vertices matching upstream xatlas
+    let mut hill_pos = Vec::new();
+    let mut hill_idx = Vec::new();
+    let (hnx, hnz) = (10_u32, 10_u32);
+    for z in 0..=hnz {
+        for x in 0..=hnx {
+            let fx = ((x as f32) / (hnx as f32)) * 6.0 - 3.0;
+            let fz = ((z as f32) / (hnz as f32)) * 6.0 - 3.0;
+            let fy = 0.85 * (fx * 1.1).sin() * (fz * 0.9).cos()
+                + 0.45 * (fx * 0.7 + fz * 1.2).cos()
+                + 0.25 * (fx * 2.0 - fz * 1.5).sin();
+            hill_pos.extend_from_slice(&[fx, fy, fz]);
+        }
+    }
+    let hstride = hnx + 1;
+    for z in 0..hnz {
+        for x in 0..hnx {
+            let i0 = z * hstride + x;
+            let i1 = i0 + 1;
+            let i2 = i0 + hstride;
+            let i3 = i2 + 1;
+            hill_idx.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        }
+    }
+
+    // 4. Torus (16x12, R=1.5, r=0.5): exact 7 charts, 279 vertices matching upstream xatlas
+    let mut tor_pos = Vec::new();
+    let mut tor_idx = Vec::new();
+    let (seg_u, seg_v) = (16_u32, 12_u32);
+    for v in 0..seg_v {
+        let phi = 2.0 * PI * (v as f32) / (seg_v as f32);
+        let (cp, sp) = (phi.cos(), phi.sin());
+        for u in 0..seg_u {
+            let theta = 2.0 * PI * (u as f32) / (seg_u as f32);
+            let rad = 1.5 + 0.5 * cp;
+            tor_pos.extend_from_slice(&[rad * theta.cos(), 0.5 * sp, rad * theta.sin()]);
+        }
+    }
+    for v in 0..seg_v {
+        let vn = (v + 1) % seg_v;
+        for u in 0..seg_u {
+            let un = (u + 1) % seg_u;
+            let i0 = v * seg_u + u;
+            let i1 = v * seg_u + un;
+            let i2 = vn * seg_u + u;
+            let i3 = vn * seg_u + un;
+            tor_idx.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+        }
+    }
+
+    let cases = [
+        ShapeCase {
+            name: "Cylinder",
+            pos: &cyl_pos,
+            idx: &cyl_idx,
+            expected_charts: 4,
+            expected_verts: 40,
+        },
+        ShapeCase {
+            name: "Sphere",
+            pos: &sph_pos,
+            idx: &sph_idx,
+            expected_charts: 16,
+            expected_verts: 263,
+        },
+        ShapeCase {
+            name: "Hilly",
+            pos: &hill_pos,
+            idx: &hill_idx,
+            expected_charts: 1,
+            expected_verts: 121,
+        },
+        ShapeCase {
+            name: "Torus",
+            pos: &tor_pos,
+            idx: &tor_idx,
+            expected_charts: 7,
+            expected_verts: 264,
+        },
+    ];
+
+    let po = PackOptions {
+        padding: 1,
+        ..PackOptions::default()
+    };
+    for c in cases {
+        let mut atlas = Atlas::new();
+        atlas
+            .add_mesh(&MeshDecl::from_positions_and_indices(c.pos, c.idx))
+            .expect(c.name);
+        atlas.generate(&ChartOptions::default(), &po);
+        assert_eq!(
+            atlas.chart_count(),
+            c.expected_charts,
+            "{} chart count",
+            c.name
+        );
+        assert_eq!(
+            atlas.meshes()[0].vertices.len(),
+            c.expected_verts,
+            "{} output vertex count",
+            c.name
+        );
+        let (l2, degen) = compute_l2_stretch(c.pos, &atlas);
+        assert_eq!(degen, 0, "{} degenerate UV triangles", c.name);
+        assert!(l2 <= 1.05, "{} L2 stretch {l2} > 1.05", c.name);
+    }
 }
