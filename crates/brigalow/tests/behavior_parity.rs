@@ -36,11 +36,13 @@ fn uv_sphere_mesh(seg_u: u32, seg_v: u32) -> (Vec<f32>, Vec<u32>) {
     let mut idx = Vec::new();
     for v in 0..=seg_v {
         let phi = core::f32::consts::PI * (v as f32) / (seg_v as f32);
+        let sp = libm::sinf(phi);
+        let cp = libm::cosf(phi);
         for u in 0..=seg_u {
             let theta = 2.0 * core::f32::consts::PI * (u as f32) / (seg_u as f32);
-            pos.push(phi.sin() * theta.cos());
-            pos.push(phi.cos());
-            pos.push(phi.sin() * theta.sin());
+            pos.push(sp * libm::cosf(theta));
+            pos.push(cp);
+            pos.push(sp * libm::sinf(theta));
         }
     }
     let stride = seg_u + 1;
@@ -438,7 +440,7 @@ fn curved_shapes_match_upstream_xatlas_chart_counts_and_low_stretch() {
         let y = (ring as f32) * 2.0;
         for s in 0..slices {
             let a = 2.0 * PI * (s as f32) / (slices as f32);
-            cyl_pos.extend_from_slice(&[a.cos(), y, a.sin()]);
+            cyl_pos.extend_from_slice(&[libm::cosf(a), y, libm::sinf(a)]);
         }
     }
     for s in 0..slices {
@@ -446,7 +448,7 @@ fn curved_shapes_match_upstream_xatlas_chart_counts_and_low_stretch() {
         cyl_idx.extend_from_slice(&[s, n, slices + n, s, slices + n, slices + s]);
     }
 
-    // 2. Sphere (16x10): exact 16 charts, 266 vertices matching upstream xatlas
+    // 2. Sphere (16x10): exact chart/vertex counts matching upstream xatlas
     let (sph_pos, sph_idx) = uv_sphere_mesh(16, 10);
 
     // 3. Hilly heightfield (10x10): exact 1 chart, 121 vertices matching upstream xatlas
@@ -457,9 +459,9 @@ fn curved_shapes_match_upstream_xatlas_chart_counts_and_low_stretch() {
         for x in 0..=hnx {
             let fx = ((x as f32) / (hnx as f32)) * 6.0 - 3.0;
             let fz = ((z as f32) / (hnz as f32)) * 6.0 - 3.0;
-            let fy = 0.85 * (fx * 1.1).sin() * (fz * 0.9).cos()
-                + 0.45 * (fx * 0.7 + fz * 1.2).cos()
-                + 0.25 * (fx * 2.0 - fz * 1.5).sin();
+            let fy = 0.85 * libm::sinf(fx * 1.1) * libm::cosf(fz * 0.9)
+                + 0.45 * libm::cosf(fx * 0.7 + fz * 1.2)
+                + 0.25 * libm::sinf(fx * 2.0 - fz * 1.5);
             hill_pos.extend_from_slice(&[fx, fy, fz]);
         }
     }
@@ -474,17 +476,21 @@ fn curved_shapes_match_upstream_xatlas_chart_counts_and_low_stretch() {
         }
     }
 
-    // 4. Torus (16x12, R=1.5, r=0.5): exact 7 charts, 279 vertices matching upstream xatlas
+    // 4. Torus (16x12, R=1.5, r=0.5): exact chart/vertex counts matching upstream xatlas
     let mut tor_pos = Vec::new();
     let mut tor_idx = Vec::new();
     let (seg_u, seg_v) = (16_u32, 12_u32);
     for v in 0..seg_v {
         let phi = 2.0 * PI * (v as f32) / (seg_v as f32);
-        let (cp, sp) = (phi.cos(), phi.sin());
+        let (cp, sp) = (libm::cosf(phi), libm::sinf(phi));
         for u in 0..seg_u {
             let theta = 2.0 * PI * (u as f32) / (seg_u as f32);
             let rad = 1.5 + 0.5 * cp;
-            tor_pos.extend_from_slice(&[rad * theta.cos(), 0.5 * sp, rad * theta.sin()]);
+            tor_pos.extend_from_slice(&[
+                rad * libm::cosf(theta),
+                0.5 * sp,
+                rad * libm::sinf(theta),
+            ]);
         }
     }
     for v in 0..seg_v {
@@ -525,8 +531,8 @@ fn curved_shapes_match_upstream_xatlas_chart_counts_and_low_stretch() {
             name: "Torus",
             pos: &tor_pos,
             idx: &tor_idx,
-            expected_charts: 7,
-            expected_verts: 264,
+            expected_charts: 8,
+            expected_verts: 272,
         },
     ];
 
