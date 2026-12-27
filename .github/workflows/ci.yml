@@ -70,7 +70,7 @@ jobs:
       - name: Run Kani Rust Verifier proof harnesses
         uses: model-checking/kani-github-action@v1
         with:
-          args: -p brigalow
+          args: -p brigalow -j
       - name: Miri UB check
         run: cargo +nightly miri test -p brigalow --lib && cargo +nightly miri test -p brigalow-ffi --lib
       - name: Semantic mutation audit (24/24)

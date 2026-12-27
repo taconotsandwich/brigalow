@@ -631,17 +631,59 @@ pub(crate) fn weld_uv_positions(uvs: &[Vec2], epsilon: f32) -> Vec<u32> {
     canonical
 }
 
+fn weld_positions_small(positions: &[Vec3], eps_sq: f64) -> Vec<u32> {
+    let n = positions.len();
+    let mut canonical = vec![0_u32; n];
+    let mut i = 0_usize;
+    while i < n {
+        #[allow(clippy::cast_possible_truncation)]
+        let self_id = i as u32;
+        let p = positions[i];
+        if !p.is_finite() {
+            canonical[i] = self_id;
+            i += 1;
+            continue;
+        }
+        let mut found = self_id;
+        let mut j = 0_usize;
+        while j < i {
+            if canonical[j] as usize == j {
+                let q = positions[j];
+                if q.is_finite() {
+                    let ddx = f64::from(q.x) - f64::from(p.x);
+                    let ddy = f64::from(q.y) - f64::from(p.y);
+                    let ddz = f64::from(q.z) - f64::from(p.z);
+                    if ddx * ddx + ddy * ddy + ddz * ddz <= eps_sq {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            found = j as u32;
+                        }
+                        break;
+                    }
+                }
+            }
+            j += 1;
+        }
+        canonical[i] = found;
+        i += 1;
+    }
+    canonical
+}
+
 pub(crate) fn weld_positions(positions: &[Vec3], epsilon: f32) -> Vec<u32> {
     const MAX_GRID_COORD: f64 = 4.0e18;
     let n = positions.len();
-    let mut canonical = vec![0_u32; n];
     let safe_eps = if epsilon.is_finite() && epsilon > 0.0 {
         f64::from(epsilon).max(1.0e-9)
     } else {
         1.0e-9
     };
-    let inv_cell = 1.0 / (safe_eps * 2.0).max(1.0e-9);
     let eps_sq = safe_eps * safe_eps;
+    if n <= 16 {
+        return weld_positions_small(positions, eps_sq);
+    }
+    let mut canonical = vec![0_u32; n];
+    let inv_cell = 1.0 / (safe_eps * 2.0).max(1.0e-9);
     let mut grid: HashMap<[i64; 3], SmallVec<[u32; 4]>, FxBuildHasher> =
         HashMap::with_capacity_and_hasher(n, FxBuildHasher);
 
