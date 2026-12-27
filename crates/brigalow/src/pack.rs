@@ -344,7 +344,13 @@ impl BitImage {
     /// Counts total set bits (`1`s) in the bitmap.
     #[must_use]
     pub fn count_ones(&self) -> u64 {
-        self.words.iter().map(|w| u64::from(w.count_ones())).sum()
+        let mut total = 0_u64;
+        let mut i = 0_usize;
+        while i < self.words.len() {
+            total += u64::from(self.words[i].count_ones());
+            i += 1;
+        }
+        total
     }
 }
 
@@ -362,7 +368,7 @@ pub(crate) struct SparseMask {
 impl SparseMask {
     pub(crate) fn from_bit_image(img: &BitImage) -> Self {
         let rs = img.row_stride as usize;
-        let mut test_words = Vec::new();
+        let mut test_words = Vec::with_capacity(rs * (img.height as usize));
         for sy in 0..img.height {
             let row_off = (sy as usize) * rs;
             for sw in 0..rs {
@@ -374,7 +380,18 @@ impl SparseMask {
             }
         }
         // Check densest words first for faster rejection in `can_blit_sparse`.
-        test_words.sort_unstable_by_key(|a| core::cmp::Reverse(a.2.count_ones()));
+        let mut i = 1_usize;
+        while i < test_words.len() {
+            let cur = test_words[i];
+            let cur_pop = cur.2.count_ones();
+            let mut j = i;
+            while j > 0 && test_words[j - 1].2.count_ones() < cur_pop {
+                test_words[j] = test_words[j - 1];
+                j -= 1;
+            }
+            test_words[j] = cur;
+            i += 1;
+        }
         Self {
             width: img.width,
             height: img.height,
@@ -394,7 +411,9 @@ impl SparseMask {
         let bit_off = ox & 63;
         let words = sheet.words.as_slice();
         if bit_off == 0 {
-            for &(sy, sw, mask) in &self.test_words {
+            let mut i = 0_usize;
+            while i < self.test_words.len() {
+                let (sy, sw, mask) = self.test_words[i];
                 let idx = (oy as usize + sy as usize) * rs + base_word_x + sw as usize;
                 if let Some(&dst) = words.get(idx) {
                     if (dst & mask) != 0 {
@@ -403,10 +422,13 @@ impl SparseMask {
                 } else {
                     return false;
                 }
+                i += 1;
             }
         } else {
             let inv_shift = 64 - bit_off;
-            for &(sy, sw, mask) in &self.test_words {
+            let mut i = 0_usize;
+            while i < self.test_words.len() {
+                let (sy, sw, mask) = self.test_words[i];
                 let idx = (oy as usize + sy as usize) * rs + base_word_x + sw as usize;
                 let w0 = mask << bit_off;
                 if let Some(&dst0) = words.get(idx) {
@@ -426,6 +448,7 @@ impl SparseMask {
                         return false;
                     }
                 }
+                i += 1;
             }
         }
         true
@@ -438,15 +461,20 @@ impl SparseMask {
         let bit_off = ox & 63;
         let words = sheet.words.as_mut_slice();
         if bit_off == 0 {
-            for &(sy, sw, mask) in &self.test_words {
+            let mut i = 0_usize;
+            while i < self.test_words.len() {
+                let (sy, sw, mask) = self.test_words[i];
                 let idx = (oy as usize + sy as usize) * rs + base_word_x + sw as usize;
                 if let Some(dst) = words.get_mut(idx) {
                     *dst |= mask;
                 }
+                i += 1;
             }
         } else {
             let inv_shift = 64 - bit_off;
-            for &(sy, sw, mask) in &self.test_words {
+            let mut i = 0_usize;
+            while i < self.test_words.len() {
+                let (sy, sw, mask) = self.test_words[i];
                 let idx = (oy as usize + sy as usize) * rs + base_word_x + sw as usize;
                 if let Some(dst0) = words.get_mut(idx) {
                     *dst0 |= mask << bit_off;
@@ -457,6 +485,7 @@ impl SparseMask {
                         *dst1 |= w1;
                     }
                 }
+                i += 1;
             }
         }
     }

@@ -64,9 +64,15 @@ impl CsrMatrix {
                 continue;
             }
             let row = &mut row_maps[r];
-            if let Some(slot) = row.iter_mut().find(|(col, _)| *col == c) {
-                slot.1 += v;
-            } else {
+            let mut idx = 0_usize;
+            while idx < row.len() {
+                if row[idx].0 == c {
+                    row[idx].1 += v;
+                    break;
+                }
+                idx += 1;
+            }
+            if idx == row.len() {
                 row.push((c, v));
             }
         }
@@ -78,7 +84,21 @@ impl CsrMatrix {
         row_ptr.push(0);
 
         for (r, row) in row_maps.iter_mut().enumerate() {
-            row.sort_unstable_by_key(|&(c, _)| c);
+            if row.len() <= 16 {
+                let mut i = 1_usize;
+                while i < row.len() {
+                    let cur = row[i];
+                    let mut j = i;
+                    while j > 0 && row[j - 1].0 > cur.0 {
+                        row[j] = row[j - 1];
+                        j -= 1;
+                    }
+                    row[j] = cur;
+                    i += 1;
+                }
+            } else {
+                row.sort_unstable_by_key(|&(c, _)| c);
+            }
             for &(c, v) in row.iter() {
                 if !v.is_finite() || v.abs() == 0.0 {
                     continue;
@@ -725,7 +745,11 @@ pub(crate) fn validate_chart_uvs(
     }
 
     // Collect boundary segments `(weld_u, weld_v, p0, p1)` and check intersections via UniformGrid2
-    let face_set: HashSet<u32, FxBuildHasher> = faces.iter().copied().collect();
+    let face_set: Option<HashSet<u32, FxBuildHasher>> = if faces.len() > 16 {
+        Some(faces.iter().copied().collect())
+    } else {
+        None
+    };
     let mut segments: Vec<(u32, u32, Vec2, Vec2)> = Vec::new();
     for (fi, &f) in faces.iter().enumerate() {
         let t = f as usize;
@@ -733,7 +757,12 @@ pub(crate) fn validate_chart_uvs(
         let fuv = face_uvs[fi];
         for e in 0..3 {
             let twin = mesh.halfedge_twin[t * 3 + e];
-            if twin == INVALID_INDEX || !face_set.contains(&(twin / 3)) {
+            let in_chart = twin != INVALID_INDEX
+                && match &face_set {
+                    Some(set) => set.contains(&(twin / 3)),
+                    None => faces.contains(&(twin / 3)),
+                };
+            if !in_chart {
                 segments.push((wv[e], wv[(e + 1) % 3], fuv[e], fuv[(e + 1) % 3]));
             }
         }
@@ -749,6 +778,27 @@ fn boundary_segments_self_intersect(
     max_uv: Vec2,
 ) -> bool {
     if segments.len() < 4 {
+        return false;
+    }
+    if segments.len() <= 16 {
+        let mut i = 0_usize;
+        while i < segments.len() {
+            let (u0, v0, p0, p1) = segments[i];
+            let mut j = i + 1;
+            while j < segments.len() {
+                let (u1, v1, q0, q1) = segments[j];
+                if u0 != u1
+                    && u0 != v1
+                    && v0 != u1
+                    && v0 != v1
+                    && segments_properly_intersect_2d(p0, p1, q0, q1)
+                {
+                    return true;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
         return false;
     }
     let extent = (max_uv - min_uv).max(Vec2::splat(1.0e-6));

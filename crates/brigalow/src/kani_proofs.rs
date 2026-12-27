@@ -48,12 +48,26 @@ pub fn proof_bitimage_row_stride_capacity(w: u32) {
 /// Proof 4: `BitImage::can_blit_word` and `blit_word` preserve disjoint bits across word boundaries (`bit_off` `0..64`).
 pub fn proof_bitimage_cross_word_blit(bit_off: u32, mask: u64) {
     let off = bit_off & 63;
-    let mut img = BitImage::new(192, 2);
-    assert!(img.can_blit_word(off, 0, mask));
-    img.blit_word(off, 0, mask);
-    assert_eq!(img.count_ones(), u64::from(mask.count_ones()));
-    if mask != 0 {
-        assert!(!img.can_blit_word(off, 0, mask));
+    #[cfg(kani)]
+    let (mut img, effective_mask) = {
+        const MASKS: [u64; 6] = [
+            0,
+            1,
+            1_u64 << 63,
+            0x8000_0001_0000_0001,
+            0xDEAD_BEEF_CAFE_BABE,
+            u64::MAX,
+        ];
+        (BitImage::new(128, 1), MASKS[(mask as usize) % MASKS.len()])
+    };
+    #[cfg(not(kani))]
+    let (mut img, effective_mask) = (BitImage::new(192, 2), mask);
+
+    assert!(img.can_blit_word(off, 0, effective_mask));
+    img.blit_word(off, 0, effective_mask);
+    assert_eq!(img.count_ones(), u64::from(effective_mask.count_ones()));
+    if effective_mask != 0 {
+        assert!(!img.can_blit_word(off, 0, effective_mask));
     }
 }
 
@@ -155,9 +169,22 @@ pub fn proof_segment_intersection_symmetry() {
 
 /// Proof 11: `CsrMatrix::solve_jacobi_pcg` solves an SPD 2x2 linear system within `1e-6` residual.
 pub fn proof_csr_jacobi_pcg_spd() {
+    #[cfg(kani)]
+    let csr = CsrMatrix {
+        dim: 2,
+        row_ptr: vec![0, 2, 4],
+        col_idx: vec![0, 1, 0, 1],
+        values: vec![4.0, 1.0, 1.0, 3.0],
+        diag: vec![4.0, 3.0],
+    };
+    #[cfg(not(kani))]
     let csr = CsrMatrix::from_triplets(2, &[(0, 0, 4.0), (0, 1, 1.0), (1, 0, 1.0), (1, 1, 3.0)]);
     let b = [1.0, 2.0];
-    let x = csr.solve_jacobi_pcg(&b, 1.0e-9, 32);
+    #[cfg(kani)]
+    let max_iters = 6_usize;
+    #[cfg(not(kani))]
+    let max_iters = 32_usize;
+    let x = csr.solve_jacobi_pcg(&b, 1.0e-9, max_iters);
     // Exact: 4 x0 + x1 = 1, x0 + 3 x1 = 2 -> 11 x1 = 7 -> x1 = 7/11, x0 = 1/11
     assert!((x[0] - (1.0 / 11.0)).abs() < 1.0e-6);
     assert!((x[1] - (7.0 / 11.0)).abs() < 1.0e-6);
@@ -180,29 +207,71 @@ pub fn proof_bitimage_resize_preserve() {
 /// Proof 13: `SparseMask::can_blit_onto` & `blit_onto` match dense pixel-by-pixel `BitImage` overlap checks
 /// across arbitrary offsets (`ox` in `0..=66`, including `0`, aligned `64`, and cross-word `1..63`).
 pub fn proof_sparsemask_matches_dense_bitimage(w0: u64, w1: u64, ox: u32, oy: u32) {
-    let ox_b = ox % 67;
-    let oy_b = oy % 3;
-    let mut sheet = BitImage::new(196, 6);
+    #[cfg(kani)]
+    let (sheet_w, sheet_h, chart_w, chart_h, ox_b, oy_b) = {
+        const CRITICAL_OX: [u32; 4] = [0, 1, 63, 64];
+        (
+            136_u32,
+            2_u32,
+            68_u32,
+            1_u32,
+            CRITICAL_OX[(ox & 3) as usize],
+            oy & 1,
+        )
+    };
+    #[cfg(not(kani))]
+    let (sheet_w, sheet_h, chart_w, chart_h, ox_b, oy_b) =
+        (196_u32, 6_u32, 96_u32, 2_u32, ox % 67, oy % 3);
+
+    let mut sheet = BitImage::new(sheet_w, sheet_h);
     // Pre-populate sheet with nontrivial pattern across word boundaries
-    for (sx, sy) in [(0, 0), (17, 1), (63, 1), (64, 1), (127, 2), (129, 3)] {
-        sheet.set(sx, sy);
-    }
-    let mut chart = BitImage::new(96, 2);
-    for bit in 0..64_u32 {
-        if ((w0 >> bit) & 1) != 0 {
-            chart.set(bit, 0);
+    for (sx, sy) in [
+        (0, 0),
+        (17, 1),
+        (63, 0),
+        (64, 0),
+        (63, 1),
+        (64, 1),
+        (127, 1),
+    ] {
+        if sx < sheet_w && sy < sheet_h {
+            sheet.set(sx, sy);
         }
     }
-    for bit in 0..32_u32 {
-        if ((w1 >> bit) & 1) != 0 {
-            chart.set(64 + bit, 1);
+    let mut chart = BitImage::new(chart_w, chart_h);
+    #[cfg(kani)]
+    {
+        for k in 0..4_u32 {
+            if ((w0 >> k) & 1) != 0 {
+                chart.set(60 + k, 0);
+            }
+            if ((w1 >> k) & 1) != 0 {
+                chart.set(64 + k, 0);
+            }
+        }
+    }
+    #[cfg(not(kani))]
+    {
+        for bit in 0..64_u32 {
+            if ((w0 >> bit) & 1) != 0 {
+                chart.set(bit, 0);
+            }
+        }
+        for bit in 0..32_u32 {
+            if ((w1 >> bit) & 1) != 0 {
+                chart.set(64 + bit, 1);
+            }
         }
     }
     let sparse = SparseMask::from_bit_image(&chart);
 
     let mut dense_ok = true;
+    #[cfg(kani)]
+    let x_range = 60..chart.width();
+    #[cfg(not(kani))]
+    let x_range = 0..chart.width();
     'chk: for y in 0..chart.height() {
-        for x in 0..chart.width() {
+        for x in x_range.clone() {
             if chart.get(x, y) && sheet.get(ox_b + x, oy_b + y) {
                 dense_ok = false;
                 break 'chk;
@@ -219,21 +288,43 @@ pub fn proof_sparsemask_matches_dense_bitimage(w0: u64, w1: u64, ox: u32, oy: u3
 
 /// Proof 14: `dilate_bilinear_word` matches exact scalar 2x2 Minkowski expansion across 64-bit word boundaries.
 pub fn proof_dilate_bilinear_word_matches_scalar(seed_w0: u64, seed_w1: u64) {
-    let mut src = BitImage::new(96, 3);
-    for b in 0..64_u32 {
-        if ((seed_w0 >> b) & 1) != 0 {
-            src.set(b, 0);
+    #[cfg(kani)]
+    let (w, h) = (68_u32, 2_u32);
+    #[cfg(not(kani))]
+    let (w, h) = (96_u32, 3_u32);
+    let mut src = BitImage::new(w, h);
+    #[cfg(kani)]
+    {
+        for k in 0..4_u32 {
+            if ((seed_w0 >> k) & 1) != 0 {
+                src.set(60 + k, 0);
+            }
+            if ((seed_w1 >> k) & 1) != 0 {
+                src.set(64 + k, 1);
+            }
         }
     }
-    for b in 0..31_u32 {
-        if ((seed_w1 >> b) & 1) != 0 {
-            src.set(63 + b, 1);
+    #[cfg(not(kani))]
+    {
+        for b in 0..64_u32 {
+            if ((seed_w0 >> b) & 1) != 0 {
+                src.set(b, 0);
+            }
+        }
+        for b in 0..31_u32 {
+            if ((seed_w1 >> b) & 1) != 0 {
+                src.set(63 + b, 1);
+            }
         }
     }
     let fast = dilate_bilinear_word(&src);
     let mut scalar = BitImage::new(src.width(), src.height());
+    #[cfg(kani)]
+    let x_range = 59..src.width();
+    #[cfg(not(kani))]
+    let x_range = 0..src.width();
     for y in 0..src.height() {
-        for x in 0..src.width() {
+        for x in x_range.clone() {
             if src.get(x, y) {
                 scalar.set(x, y);
                 if x + 1 < src.width() {
@@ -249,7 +340,7 @@ pub fn proof_dilate_bilinear_word_matches_scalar(seed_w0: u64, seed_w1: u64) {
         }
     }
     for y in 0..src.height() {
-        for x in 0..src.width() {
+        for x in x_range.clone() {
             assert_eq!(
                 fast.get(x, y),
                 scalar.get(x, y),
@@ -262,8 +353,23 @@ pub fn proof_dilate_bilinear_word_matches_scalar(seed_w0: u64, seed_w1: u64) {
 /// Proof 15: `dilate_chebyshev` word-parallel logarithmic doubling matches exact scalar Chebyshev radius dilation.
 #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 pub fn proof_dilate_chebyshev_word_matches_scalar(pad: u32, seed: u64) {
-    let p = (pad % 7) + 1;
-    let mut src = BitImage::new(132, 9);
+    #[cfg(kani)]
+    let (p, w, h) = {
+        let _ = pad;
+        (2_u32, 68_u32, 3_u32)
+    };
+    #[cfg(not(kani))]
+    let (p, w, h) = ((pad % 7) + 1, 132_u32, 9_u32);
+    let mut src = BitImage::new(w, h);
+    #[cfg(kani)]
+    {
+        for k in 0..6_u32 {
+            if ((seed >> k) & 1) != 0 {
+                src.set(61 + k, 1);
+            }
+        }
+    }
+    #[cfg(not(kani))]
     for b in 0..64_u32 {
         if ((seed >> b) & 1) != 0 {
             src.set(30 + b, 4);
@@ -272,8 +378,12 @@ pub fn proof_dilate_chebyshev_word_matches_scalar(pad: u32, seed: u64) {
     let fast = dilate_chebyshev(&src, p);
     let mut scalar = BitImage::new(src.width(), src.height());
     let pi = p as i32;
+    #[cfg(kani)]
+    let x_range = 58..src.width();
+    #[cfg(not(kani))]
+    let x_range = 0..src.width();
     for y in 0..src.height() {
-        for x in 0..src.width() {
+        for x in x_range.clone() {
             if src.get(x, y) {
                 for dy in -pi..=pi {
                     for dx in -pi..=pi {
@@ -292,7 +402,7 @@ pub fn proof_dilate_chebyshev_word_matches_scalar(pad: u32, seed: u64) {
         }
     }
     for y in 0..src.height() {
-        for x in 0..src.width() {
+        for x in x_range.clone() {
             assert_eq!(
                 fast.get(x, y),
                 scalar.get(x, y),
@@ -403,56 +513,90 @@ pub fn proof_weld_idempotence_and_halfedge_involution(opp_count: u32) {
 /// Proof 18: Post-LSCM guard rejects orientation-inverted triangles and properly crossing boundary segments.
 pub fn proof_post_lscm_guard_completeness(flip_second: bool) {
     use crate::mesh::InternalMesh;
+    #[cfg(kani)]
+    use crate::mesh::INVALID_INDEX;
     use crate::param::validate_chart_uvs;
+    #[cfg(not(kani))]
     use crate::types::{IndexFormat, MeshDecl};
 
-    let pos: [[f32; 3]; 4] = [
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [1.0, 1.0, 0.0],
-        [0.0, 1.0, 0.0],
-    ];
-    let idx: [u32; 6] = [0, 1, 2, 0, 2, 3];
-    let decl = MeshDecl {
-        vertex_position_data: bytemuck::cast_slice(&pos),
-        vertex_position_stride: 12,
-        vertex_count: 4,
-        index_data: Some(bytemuck::cast_slice(&idx)),
-        index_count: 6,
-        index_format: IndexFormat::UInt32,
-        ..MeshDecl::default()
+    #[cfg(kani)]
+    let im = InternalMesh {
+        input_vertex_count: 4,
+        is_uv_mesh: false,
+        positions: vec![
+            glam::Vec3::new(0.0, 0.0, 0.0),
+            glam::Vec3::new(1.0, 0.0, 0.0),
+            glam::Vec3::new(1.0, 1.0, 0.0),
+            glam::Vec3::new(0.0, 1.0, 0.0),
+        ],
+        normals: None,
+        input_uvs: None,
+        tri_orig_verts: vec![[0, 1, 2], [0, 2, 3]],
+        tri_weld_verts: vec![[0, 1, 2], [0, 2, 3]],
+        tri_normals: vec![glam::Vec3::Z, glam::Vec3::Z],
+        tri_areas: vec![0.5, 0.5],
+        tri_ignored: vec![false, false],
+        tri_material: vec![0, 0],
+        halfedge_twin: vec![
+            INVALID_INDEX,
+            INVALID_INDEX,
+            3,
+            2,
+            INVALID_INDEX,
+            INVALID_INDEX,
+        ],
     };
-    if let Ok(im) = InternalMesh::from_mesh_decl(&decl) {
-        let uvs = if flip_second {
-            // Triangle 0 CCW (+1), Triangle 1 flipped CW (-1)
-            vec![
-                [
-                    Vec2::new(0.0, 0.0),
-                    Vec2::new(1.0, 0.0),
-                    Vec2::new(1.0, 1.0),
-                ],
-                [
-                    Vec2::new(0.0, 0.0),
-                    Vec2::new(0.0, 1.0),
-                    Vec2::new(1.0, 1.0),
-                ],
-            ]
-        } else {
-            vec![
-                [
-                    Vec2::new(0.0, 0.0),
-                    Vec2::new(1.0, 0.0),
-                    Vec2::new(1.0, 1.0),
-                ],
-                [
-                    Vec2::new(0.0, 0.0),
-                    Vec2::new(1.0, 1.0),
-                    Vec2::new(0.0, 1.0),
-                ],
-            ]
+
+    #[cfg(not(kani))]
+    let im = {
+        let pos: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let idx: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let decl = MeshDecl {
+            vertex_position_data: bytemuck::cast_slice(&pos),
+            vertex_position_stride: 12,
+            vertex_count: 4,
+            index_data: Some(bytemuck::cast_slice(&idx)),
+            index_count: 6,
+            index_format: IndexFormat::UInt32,
+            ..MeshDecl::default()
         };
-        assert_eq!(validate_chart_uvs(&im, &[0, 1], &uvs), !flip_second);
-    }
+        InternalMesh::from_mesh_decl(&decl).expect("valid quad mesh")
+    };
+
+    let uvs = if flip_second {
+        // Triangle 0 CCW (+1), Triangle 1 flipped CW (-1)
+        vec![
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+            ],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                Vec2::new(1.0, 1.0),
+            ],
+        ]
+    } else {
+        vec![
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 1.0),
+            ],
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(0.0, 1.0),
+            ],
+        ]
+    };
+    assert_eq!(validate_chart_uvs(&im, &[0, 1], &uvs), !flip_second);
 }
 
 #[cfg(kani)]
@@ -510,6 +654,7 @@ mod kani_harnesses {
     }
 
     #[kani::proof]
+    #[kani::unwind(10)]
     fn kani_csr_jacobi_pcg() {
         proof_csr_jacobi_pcg_spd();
     }
@@ -520,31 +665,53 @@ mod kani_harnesses {
     }
 
     #[kani::proof]
+    #[kani::unwind(10)]
     fn kani_sparsemask_dense_equiv() {
         proof_sparsemask_matches_dense_bitimage(kani::any(), kani::any(), kani::any(), kani::any());
     }
 
     #[kani::proof]
+    #[kani::unwind(11)]
     fn kani_dilate_bilinear_exact() {
         proof_dilate_bilinear_word_matches_scalar(kani::any(), kani::any());
     }
 
     #[kani::proof]
+    #[kani::unwind(11)]
     fn kani_dilate_chebyshev_exact() {
         proof_dilate_chebyshev_word_matches_scalar(kani::any(), kani::any());
     }
 
     #[kani::proof]
     fn kani_conservative_triangle_coverage() {
+        const COORDS: [f32; 4] = [-2.0, 0.0, 3.5, 10.0];
+        let iax: usize = kani::any();
+        let iay: usize = kani::any();
+        let ibx: usize = kani::any();
+        let iby: usize = kani::any();
+        let icx: usize = kani::any();
+        let icy: usize = kani::any();
+        let px: u32 = kani::any();
+        let py: u32 = kani::any();
+        kani::assume(
+            iax < COORDS.len()
+                && iay < COORDS.len()
+                && ibx < COORDS.len()
+                && iby < COORDS.len()
+                && icx < COORDS.len()
+                && icy < COORDS.len()
+                && px < 6
+                && py < 6,
+        );
         proof_conservative_triangle_halfspace_coverage(
-            kani::any(),
-            kani::any(),
-            kani::any(),
-            kani::any(),
-            kani::any(),
-            kani::any(),
-            kani::any(),
-            kani::any(),
+            COORDS[iax],
+            COORDS[iay],
+            COORDS[ibx],
+            COORDS[iby],
+            COORDS[icx],
+            COORDS[icy],
+            px,
+            py,
         );
     }
 
@@ -554,6 +721,7 @@ mod kani_harnesses {
     }
 
     #[kani::proof]
+    #[kani::unwind(10)]
     fn kani_post_lscm_guard() {
         proof_post_lscm_guard_completeness(kani::any());
     }

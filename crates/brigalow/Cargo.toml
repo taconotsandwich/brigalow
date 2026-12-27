@@ -28,6 +28,9 @@ rustc-hash = { workspace = true }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"], optional = true }
 smallvec = { workspace = true }
 
+[target.'cfg(kani)'.dependencies]
+glam = { version = "0.33", default-features = false, features = ["scalar-math"] }
+
 [dev-dependencies]
 proptest = "1.6"
 
