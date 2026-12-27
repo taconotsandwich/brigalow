@@ -422,7 +422,7 @@ fn curved_shapes_match_upstream_xatlas_chart_counts_and_low_stretch() {
             ];
             let a = ds[0] * ds[0] + ds[1] * ds[1] + ds[2] * ds[2];
             let c = dt[0] * dt[0] + dt[1] * dt[1] + dt[2] * dt[2];
-            num += 0.5 * (a + c) * area3d;
+            num += f64::midpoint(a, c) * area3d;
             geom_sum += area3d;
             param_sum += area2d;
         }

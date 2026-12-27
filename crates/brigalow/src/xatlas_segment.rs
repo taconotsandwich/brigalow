@@ -1244,7 +1244,7 @@ impl ClusteredCharts {
                             [data.mesh.vertex_at(mesh_edge_index1(oedge)) as usize];
                         let d0 = n0.dot(on1).clamp(0.0_f32, 1.0_f32);
                         let d1 = n1.dot(on0).clamp(0.0_f32, 1.0_f32);
-                        (d0 + d1) * 0.5_f32
+                        f32::midpoint(d0, d1)
                     } else {
                         data.face_normals[face as usize]
                             .dot(data.face_normals[oface as usize])
